@@ -406,6 +406,23 @@ class TestEvaluationHarness(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "overlap"):
             harness.evaluate_dataset(self.dataset_path, limit_samples=1)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
+    def test_peak_reset_skipped_before_cuda_init(self):
+        from unittest.mock import patch
+        import torch
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(torch.cuda, "is_available", return_value=True), \
+                patch.object(torch.cuda, "is_initialized", return_value=False), \
+                patch.object(torch.cuda, "device_count", return_value=1), \
+                patch.object(torch.cuda, "synchronize"), \
+                patch.object(torch.cuda, "reset_peak_memory_stats",
+                             side_effect=RuntimeError("Invalid device argument")) as reset:
+            harness = EvaluationHarness(db_dir=self.db_dir, dry_run=True,
+                output_log_dir=os.path.join(tmp, "logs"), output_report_dir=os.path.join(tmp, "reports"))
+            results = harness.evaluate_dataset(self.dataset_path, limit_samples=1)
+        reset.assert_not_called()
+        self.assertEqual(results["total_queries"], 1)
+
     def test_heldout_gold_changes_cannot_change_prediction(self):
         from unittest.mock import patch
         with open(self.dataset_path) as f:

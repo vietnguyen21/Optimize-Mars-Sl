@@ -161,7 +161,8 @@ class EvaluationHarness:
             seed_everything(self.seed)
         try:
             import torch
-            if torch.cuda.is_available():
+            # An uninitialised CUDA context has no peak stats; resetting it raises.
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
                 for index in range(torch.cuda.device_count()):
                     torch.cuda.reset_peak_memory_stats(index)
         except ImportError:
