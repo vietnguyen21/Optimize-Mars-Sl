@@ -29,11 +29,12 @@ def _write_jsonl(path, rows):
 
 
 class TestMini(unittest.TestCase):
-    """Numbers from commit e48441b: 24 questions, rules reject 18, 19, 23; probe rejects 0."""
+    """Mini set (data/mini), 24 questions: rules reject 18, 19, 23; probe rejects 0."""
 
     def test_mini_numbers(self):
         res, details = m._run(MINI, MINI_DB)
-        self.assertEqual(res["n"] + res["n_gold_failed"], 24)
+        self.assertEqual(res["n_gold_failed"], 0)
+        self.assertEqual(res["n"], 24)
         rule_ids = {str(d["question_id"]) for d in details if d["rule_rejected"]}
         self.assertEqual(rule_ids, {"18", "19", "23"})
         self.assertEqual(res["false_rejections"], 3)
@@ -87,6 +88,23 @@ class TestSynthetic(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(m.classify_probe_error(sql, err), "blocked_keyword")
 
+    def test_probe_timeouts_are_counted_as_timeout(self):
+        # 200^5 rows: the probe's 1.5 s limit must fire. The gold executor is stubbed, only the probe is under test.
+        con = sqlite3.connect(os.path.join(self.dir, "d1.sqlite"))
+        con.execute("CREATE TABLE big (x INTEGER)")
+        con.executemany("INSERT INTO big VALUES (?)", [(i,) for i in range(200)])
+        con.commit(); con.close()
+        rows = [{"question_id": "to:0", "db_id": "d1", "question": "Count the rows?",
+                 "SQL": "SELECT COUNT(*) FROM big a, big b, big c, big d, big e"},
+                {"question_id": "to:1", "db_id": "d1", "question": "Names?", "SQL": "SELECT name FROM t"}]
+        path = os.path.join(self.dir, "timeout.jsonl")
+        _write_jsonl(path, rows)
+        res = m.measure_rule_frr(path, self.dir, gold_executor=lambda db, sql: True)
+        self.assertEqual(res["n"], 2)
+        self.assertEqual(res["n_gold_failed"], 0)
+        self.assertEqual(res["probe"]["false_rejections"], 1)
+        self.assertEqual(res["probe"]["by_error"], {"timeout": 1})
+
     def test_failed_gold_not_in_n(self):
         rows = [{"question_id": "g:0", "db_id": "d1", "question": "Bad?", "SQL": "SELECT x FROM nothing"},
                 {"question_id": "g:1", "db_id": "d1", "question": "Names?", "SQL": "SELECT name FROM t"}]
@@ -101,6 +119,37 @@ class TestSynthetic(unittest.TestCase):
         path = os.path.join(self.dir, "u2028.jsonl")
         _write_jsonl(path, [{"question_id": "u:0", "db_id": "d1", "question": "a\u2028b", "SQL": "SELECT 1"}])
         self.assertEqual(len(m.read_rows(path)), 1)
+
+    def test_split_must_match_the_file(self):
+        m.check_split_input("mini", "data/mini/mini_bird.jsonl", 24)                  # ok
+        m.check_split_input("cal_a", "/x/data/retrieval_dev.jsonl", 662)              # ok
+        with self.assertRaises(ValueError):
+            m.check_split_input("cal_a", "data/mini/mini_bird.jsonl", 24)             # wrong file
+        with self.assertRaises(ValueError):
+            m.check_split_input("cal_a", "/x/retrieval_dev.jsonl", 661)               # wrong size
+        with self.assertRaises(ValueError):
+            m.check_split_input("cal_b", "/x/retrieval_dev.jsonl", 662)               # cal-B is off limits
+
+    def test_finder_reports_import_errors(self):
+        from unittest import mock
+        with mock.patch.object(m.importlib, "import_module", side_effect=ImportError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                m._find_execute_query_safely()
+
+    def test_read_rows_closes_the_file(self):
+        from unittest import mock
+        path = os.path.join(self.dir, "rows.jsonl")
+        _write_jsonl(path, [{"a": 1}])
+        opened, real_open = [], open
+
+        def tracking(*a, **k):
+            f = real_open(*a, **k)
+            opened.append(f)
+            return f
+
+        with mock.patch("builtins.open", tracking):
+            self.assertEqual(len(m.read_rows(path)), 1)
+        self.assertTrue(opened and all(f.closed for f in opened))
 
     def test_blank_middle_line_stops(self):
         path = os.path.join(self.dir, "blank.jsonl")

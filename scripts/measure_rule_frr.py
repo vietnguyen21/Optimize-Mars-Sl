@@ -9,6 +9,7 @@ Rules and probe are reported SEPARATELY.
 """
 import argparse
 import collections
+import hashlib
 import importlib
 import inspect
 import json
@@ -33,7 +34,8 @@ GOLD_TIMEOUT_S = 30  # QUC §7 / execute_query_safely
 def read_rows(path):
     """QUC §3.4: split on LF only (binary), never splitlines(); a blank line in
     the middle stops the run (report to Leader). Returns [(line_no, dict)]."""
-    raw = open(path, "rb").read().split(b"\n")
+    with open(path, "rb") as fh:
+        raw = fh.read().split(b"\n")
     if raw and raw[-1] == b"":
         raw = raw[:-1]
     rows = []
@@ -67,26 +69,33 @@ def _db_path(db_dir, db_id):
 
 # ------------------------------------------------------- gold executability
 def _find_execute_query_safely():
-    """Locate the repo's execute_query_safely (QUC §7 names metrics.py:63-71)."""
-    try:
-        m = importlib.import_module("src.evaluation.metrics")
-        if hasattr(m, "execute_query_safely"):
-            return m.execute_query_safely
-    except ImportError:
-        pass
-    for pkg_name in ("src.evaluation", "src.validation"):
+    """Locate the repo's execute_query_safely (QUC §7 names metrics.py:63-71).
+    Import failures are never swallowed: each one is printed to stderr and, if the function is not found,
+    listed in the error."""
+    errors = []
+
+    def attempt(name):
         try:
-            pkg = importlib.import_module(pkg_name)
-        except ImportError:
+            return importlib.import_module(name)
+        except Exception as e:            # report, do not hide
+            errors.append((name, f"{type(e).__name__}: {e}"))
+            print(f"[measure_rule_frr] cannot import {name}: {type(e).__name__}: {e}", file=sys.stderr)
+            return None
+
+    m = attempt("src.evaluation.metrics")
+    if m is not None and hasattr(m, "execute_query_safely"):
+        return m.execute_query_safely
+    for pkg_name in ("src.evaluation", "src.validation"):
+        pkg = attempt(pkg_name)
+        if pkg is None:
             continue
         for mi in pkgutil.iter_modules(pkg.__path__):
-            try:
-                m = importlib.import_module(f"{pkg_name}.{mi.name}")
-            except Exception:
-                continue
-            if hasattr(m, "execute_query_safely"):
+            m = attempt(f"{pkg_name}.{mi.name}")
+            if m is not None and hasattr(m, "execute_query_safely"):
+                print(f"[measure_rule_frr] execute_query_safely found in {m.__name__}", file=sys.stderr)
                 return m.execute_query_safely
-    raise RuntimeError("execute_query_safely not found; do not fall back to a mock (QUC §14.2). Report to Leader.")
+    raise RuntimeError("execute_query_safely not found; do not fall back to a mock (QUC §14.2). Report to Leader. "
+                       f"Import errors seen: {errors}")
 
 
 def _interpret(res):
@@ -226,6 +235,31 @@ def measure_rule_frr(data_path, db_dir, limit=None, gold_executor=None) -> dict:
     return _run(data_path, db_dir, limit, gold_executor)[0]
 
 
+SPLITS = {            # split -> (expected file name, expected number of rows). cal-B is deliberately absent (U21).
+    "cal_a": ("retrieval_dev.jsonl", 662),
+    "mini": ("mini_bird.jsonl", 24),
+}
+
+
+def check_split_input(split, data_path, n_rows):
+    """The --split label must describe the file that is read (the label ends up in ast_frr.json)."""
+    if split not in SPLITS:
+        raise ValueError(f"split {split!r} is not allowed here; allowed: {sorted(SPLITS)} (cal-B is off limits, U21)")
+    name, rows = SPLITS[split]
+    if os.path.basename(data_path) != name:
+        raise ValueError(f"--split {split} expects the file {name}, got {os.path.basename(data_path)}")
+    if n_rows != rows:
+        raise ValueError(f"--split {split} expects {rows} rows, {data_path} has {n_rows}")
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _commit():
     try:
         return subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture_output=True,
@@ -240,10 +274,12 @@ def main():
     ap.add_argument("db_dir")
     ap.add_argument("out_path")
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--split", default="cal_a")
+    ap.add_argument("--split", default="cal_a", choices=sorted(SPLITS),
+                    help="must match the input file (cal-B is not allowed, U21)")
     a = ap.parse_args()
+    check_split_input(a.split, a.data_path, len(read_rows(a.data_path)))
     res, details = _run(a.data_path, a.db_dir, a.limit)
-    res.update({"split": a.split, "seed": 42, "commit": _commit(),
+    res.update({"split": a.split, "data_sha256": _sha256(a.data_path), "seed": 42, "commit": _commit(),
                 "note": "measured from members/m6/work (W1 check number, not a QA-imported result)"})
     os.makedirs(os.path.dirname(os.path.abspath(a.out_path)), exist_ok=True)
     with open(a.out_path, "w", encoding="utf-8") as f:
