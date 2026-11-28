@@ -330,7 +330,7 @@ os.environ.update({
     'NUM_CANDIDATES': '1', 'MAX_NEW_TOKENS': '128',
     'MAX_PROMPT_LENGTH': '512', 'RETRIEVAL_TOP_K': '25',
     'SCORER_DEVICE': 'cpu', 'GROUNDING_DEVICE': 'cpu',
-    'GRAMMAR_MODE': 'posthoc',
+    'GRAMMAR_MODE': 'posthoc', 'HARD_GATE': 'false',
     'TRAINING_DATA_PATHS': os.pathsep.join([
         '/kaggle/input/text2sql-data/train.jsonl',
         '/kaggle/input/text2sql-data/sft_train.jsonl',
@@ -521,6 +521,8 @@ Model full + AdamW có thể lớn hơn adapter rất nhiều. Tính cả checkp
 Set `SCORER_DEVICE=cpu` and `GROUNDING_DEVICE=cpu` initially to reserve GPU memory for the Generation Agent. CPU latency is part of end-to-end latency. Real evaluation requires trained Generation and System-1 checkpoints. Omitting `GROUNDING_CHECKPOINT` is explicitly reported as a **lexical Grounding ablation**, not the complete trained system.
 
 `GRAMMAR_MODE=posthoc` performs grammar/AST rejection after generation; it is not token-constrained decoding. Optional `GRAMMAR_MODE=xgrammar` uses a genuine HF logits processor and native XGrammar. Its documented SELECT subset is not the full SQLite language (CTEs/window functions and some valid expressions are excluded); AST verification and SQLite probing remain required. No grammar guarantees execution correctness or schema/semantic correctness. Reports record the actual constraint mode/scope.
+
+`HARD_GATE=false` (default) keeps the soft validator gate: PV-SQL violations and probe timeouts are recorded and a candidate is accepted when the probe passes or times out and the System-1 score clears the threshold. `HARD_GATE=true` (`--set HARD_GATE=true` via `run_stage.py`, or `--hard_gate` on the CLI) runs the strict-gate ablation; metrics record `hard_gate`. Log readers: under the soft gate an ACCEPT may still carry `probe_passed=false`, `is_valid_syntax=false` (probe timeout) and a non-null `rejection_reason` (the soft signals that were overridden).
 
 Set `TRAINING_DATA_PATHS` to all SFT, GRPO, embedding, and candidate training data paths separated by `os.pathsep` (`:` on Kaggle). Evaluation rejects overlapping question/database pairs and records whether this audit was performed; no paths means **not audited**, not proof of no leakage. Preserve training data attachments to make the audit possible. Held-out gold SQL is accessed only by metric computation after prediction. Read-only execution has deadlines; timeouts are recorded as failures. Rejected candidates are not relabeled as accepted; abstentions stay explicit. EX uses result comparison (ordered when gold contains ORDER BY); VSR measures executable selected predictions, not a promised 100%. Report coverage and accepted-only ECE alongside overall ECE to interpret abstentions.
 
