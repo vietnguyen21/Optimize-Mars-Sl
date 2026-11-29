@@ -3,6 +3,7 @@
   python -m unittest -v tests.test_generator_only
 """
 import hashlib
+import importlib.util
 import json
 import tempfile
 import unittest
@@ -76,6 +77,57 @@ class ExtractionTest(unittest.TestCase):
         self.assertEqual(go.extract_sql_from_generation("<answer>SELECT * FROM t"), "SELECT * FROM t")
         self.assertEqual(go.extract_sql_from_generation("Here is SQL:\n```sql\nSELECT 2;\n```"), "SELECT 2;")
         self.assertEqual(go.extract_sql_from_generation("No valid tags here"), "")
+
+
+class StopAtAnswerTest(unittest.TestCase):
+    """make_hf_generate_fn stops at the first </answer> or EOS (M12, T32)."""
+    PIECES = {5: "<answer>", 6: "SELECT 1", 7: "</", 8: "answer>", 3: " <think>more"}
+
+    def run_generate(self, suffix):
+        import torch
+
+        pieces = self.PIECES
+
+        class Tok:
+            pad_token_id, eos_token_id = 0, 9
+
+            def __call__(self, prompt, return_tensors, add_special_tokens):
+                return {"input_ids": torch.tensor([[1, 2]])}
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "".join(pieces.get(i, "") for i in ids.tolist())
+
+        class Model:
+            def __init__(self):
+                self.calls = []
+
+            def eval(self):
+                return self
+
+            def parameters(self):
+                return iter([torch.zeros(1)])
+
+            def generate(self, **kwargs):
+                self.calls.append(kwargs)
+                return torch.cat([kwargs["input_ids"], torch.tensor([suffix])], dim=1)
+
+        tok, model = Tok(), Model()
+        out = go.make_hf_generate_fn(model, tok)("Q", "CREATE TABLE t (a INT);", "")
+        call = model.calls[0]
+        self.assertEqual(call["stop_strings"], ["</answer>"])
+        self.assertIs(call["tokenizer"], tok)
+        self.assertEqual(call["eos_token_id"], 9)
+        return out
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
+    def test_tokens_after_answer_are_not_counted(self):
+        out = self.run_generate([5, 6, 7, 8, 3, 3])
+        self.assertEqual((out["tokens_out"], out["sql"]), (4, "SELECT 1"))
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
+    def test_eos_only_case_unchanged(self):
+        self.assertEqual(self.run_generate([5, 6, 9, 0])["tokens_out"], 3)
+        self.assertEqual(self.run_generate([5, 6, 6])["tokens_out"], 3)
 
 
 class StatsTest(unittest.TestCase):

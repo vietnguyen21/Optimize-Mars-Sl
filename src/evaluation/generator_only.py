@@ -184,6 +184,7 @@ def make_hf_generate_fn(model, tokenizer, prompt_format: str = "v2", max_prompt_
     Mirrors the greedy branch of CandidateGenerator._generate_with_model (do_sample=False,
     repetition_penalty=1.0). An overlong prompt is not generated: it is returned as overlength."""
     import torch
+    from src.evaluation.candidate_generator import ANSWER_STOP, answer_stop_length
     from src.training.runtime import build_prompt
     found = getattr(model, "_prompt_format", None)
     if found is None and hasattr(model, "peft_config"):
@@ -204,14 +205,12 @@ def make_hf_generate_fn(model, tokenizer, prompt_format: str = "v2", max_prompt_
         with torch.inference_mode():
             out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
                                  repetition_penalty=1.0, pad_token_id=pad_id,
-                                 eos_token_id=tokenizer.eos_token_id)
+                                 eos_token_id=tokenizer.eos_token_id,
+                                 stop_strings=[ANSWER_STOP], tokenizer=tokenizer)
         generated = out[0, n_in:]
-        ids = generated.tolist()
-        if tokenizer.eos_token_id in ids:
-            ids = ids[:ids.index(tokenizer.eos_token_id) + 1]
-        text = tokenizer.decode(generated, skip_special_tokens=True)
+        n_out, text = answer_stop_length(tokenizer, generated)
         sql = extract_sql_from_generation(text)
-        return {"sql": sql, "tokens_in": n_in, "tokens_out": len(ids), "overlength": False}
+        return {"sql": sql, "tokens_in": n_in, "tokens_out": n_out, "overlength": False}
 
     return generate
 

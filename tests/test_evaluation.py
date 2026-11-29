@@ -175,6 +175,61 @@ class TestTensorCandidateGeneration(unittest.TestCase):
 
 
 
+class TestStopAtAnswer(unittest.TestCase):
+    """CandidateGenerator stops at the first </answer> or EOS (M12, T32)."""
+    PIECES = {5: "<answer>", 6: "SELECT 1", 7: "</", 8: "answer>", 3: " <think>more</think>"}
+
+    def run_generate(self, suffix):
+        import torch
+        from types import SimpleNamespace
+
+        pieces = self.PIECES
+
+        class Tok:
+            pad_token_id, eos_token_id = 0, 9
+
+            def __call__(self, prompt, *, return_tensors, add_special_tokens):
+                return {"input_ids": torch.tensor([[1, 2]])}
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "".join(pieces.get(i, "") for i in ids.tolist())
+
+        class Model:
+            device = torch.device("cpu")
+
+            def __init__(self):
+                self.calls = []
+
+            def eval(self):
+                return self
+
+            def generate(self, **kwargs):
+                self.calls.append(kwargs)
+                return SimpleNamespace(sequences=torch.cat([kwargs["input_ids"], torch.tensor([suffix])], dim=1),
+                                       scores=tuple(torch.zeros(1, 10) for _ in suffix))
+
+            def compute_transition_scores(self, sequences, scores, normalize_logits=True):
+                return -torch.arange(1.0, len(scores) + 1)[None, :]  # -1, -2, ... per step
+
+        tok, model = Tok(), Model()
+        candidate = CandidateGenerator(model=model, tokenizer=tok).generate("Q", num_candidates=1, temperature=0)[0]
+        call = model.calls[0]
+        self.assertEqual(call["stop_strings"], ["</answer>"])
+        self.assertIs(call["tokenizer"], tok)
+        self.assertEqual(call["eos_token_id"], 9)
+        return candidate
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
+    def test_tokens_after_answer_are_not_scored(self):
+        candidate = self.run_generate([5, 6, 7, 8, 3, 3])
+        self.assertEqual((candidate.sql, candidate.reasoning), ("SELECT 1", ""))
+        self.assertAlmostEqual(candidate.logprob, -2.5)  # mean of -1..-4
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
+    def test_eos_only_case_unchanged(self):
+        self.assertAlmostEqual(self.run_generate([5, 6, 9]).logprob, -2.0)
+
+
 class TestMetricsComputation(unittest.TestCase):
     """Tests EX, VSR, ECE, Latency, and Memory metrics."""
 

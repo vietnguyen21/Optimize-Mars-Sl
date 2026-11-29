@@ -11,6 +11,30 @@ class PromptTooLongError(ValueError):
     """The grounded prompt does not fit max_prompt_length."""
 
 
+ANSWER_STOP = "</answer>"
+
+
+def answer_stop_length(tokenizer, generated):
+    """Length and text of `generated` up to and including the first EOS or the token completing </answer>.
+
+    stop_strings already stops generate() there; this also trims a backend that returns more tokens."""
+    ids = generated.tolist()
+    eos = tokenizer.eos_token_id
+    n = ids.index(eos) + 1 if eos in ids else len(ids)
+    text = tokenizer.decode(generated[:n], skip_special_tokens=True)
+    if ANSWER_STOP not in text or not text.split(ANSWER_STOP, 1)[1]:
+        return n, text
+    # Shortest prefix whose decoded text contains the stop string.
+    lo, hi = 1, n
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if ANSWER_STOP in tokenizer.decode(generated[:mid], skip_special_tokens=True):
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo, tokenizer.decode(generated[:lo], skip_special_tokens=True)
+
+
 class CandidateGenerator:
     """
     Candidate trajectory generator supporting 8 to 16 rollouts per prompt.
@@ -147,14 +171,15 @@ class CandidateGenerator:
                     num_return_sequences=1, **sampling,
                     pad_token_id=self.tokenizer.pad_token_id,
                     eos_token_id=self.tokenizer.eos_token_id,
+                    stop_strings=[ANSWER_STOP], tokenizer=self.tokenizer,
                     output_scores=True, return_dict_in_generate=True,
                     **generation_args,
                 )
                 generated = outputs.sequences[0, prompt_length:]
-                text = self.tokenizer.decode(generated, skip_special_tokens=True)
+                n_out, text = answer_stop_length(self.tokenizer, generated)
                 transitions = self.model.compute_transition_scores(
                     outputs.sequences, outputs.scores, normalize_logits=True
-                )[0]
+                )[0][:n_out]
                 # Mean sampled-token log probability, not a rank-derived constant.
                 logprob = float(transitions.mean().item()) if transitions.numel() else 0.0
             reasoning_match = re.search(r"<think>(.*?)</think>", text, re.S)
