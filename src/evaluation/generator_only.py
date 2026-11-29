@@ -317,7 +317,8 @@ def evaluate_generator_only(data_path, line_indices, db_dir, generate_fn, schema
             qid = rec["question_id"]
             if qid in done:
                 continue
-            schema = schema_fn(rec, qid)
+            safe_rec = {k: rec[k] for k in ("question", "db_id", "evidence") if k in rec}
+            schema = schema_fn(safe_rec, qid)
             # Explicit allowlist: neither gold SQL nor labels can reach generation.
             _cuda_begin(torch)
             started = time.perf_counter()

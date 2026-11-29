@@ -2,6 +2,7 @@
 
 B0  python scripts/eval_generator_only.py --run-dir <Drive>/runs/m5-eval-b0-seed42 --baseline b0 \\
         --checkpoint Qwen/Qwen2.5-Coder-3B-Instruct --schema-mode full --data-dir <Drive>/data
+B1  ... --baseline b1 --checkpoint Qwen/Qwen2.5-Coder-3B-Instruct --schema-mode sprime --sprime-file <s_prime_cal_a.jsonl>
 B2  ... --baseline b2 --checkpoint <SFT100> --schema-mode sprime --sprime-file <s_prime_cal_a.jsonl> --prompt-format v1
 
 Results go to <run-dir>/cal_a300/{full,sprime}/ (QUC U4). Rerunning the same command resumes.
@@ -36,7 +37,7 @@ def main() -> None:
     parser.add_argument("--db-dir", default=LOCAL_DB_DIR)
     parser.add_argument("--prompt-format", choices=["v1", "v2"], default="v2")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--device", default=None, help="override device (default: cuda:0 if available else cpu)")
     parser.add_argument("--max-prompt-length", type=int, default=2048)
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--limit", type=int, help="first N of the 300 (smoke check only; not a result)")
@@ -72,10 +73,11 @@ def main() -> None:
         schema_fn = make_sprime_schema_fn(load_sprime(args.sprime_file), args.db_dir)
     else:
         schema_fn = lambda row, row_id: full_schema(row, args.db_dir)  # noqa: E731
-    model, tokenizer = load_causal_model(args.checkpoint, training=False, device=args.device)
+    import torch
+    device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+    model, tokenizer = load_causal_model(args.checkpoint, training=False, device=device)
     generate_fn = make_hf_generate_fn(model, tokenizer, args.prompt_format,
                                       args.max_prompt_length, args.max_new_tokens)
-    import torch
     gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
     meta = {"baseline": args.baseline, "split": "cal_a300", "checkpoint": args.checkpoint,
             "commit": provenance["commit"], "seed": args.seed, "prompt_format": args.prompt_format, "gpu": gpu,

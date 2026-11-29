@@ -112,12 +112,17 @@ class EvaluateTest(unittest.TestCase):
         rows = [json.loads(l) for l in (Path(self.out) / "predictions.jsonl").read_text().splitlines()]
         self.assertEqual(list(rows[0]), go.PREDICTION_FIELDS)
         self.assertEqual([r["question_id"] for r in rows], [f"mini_bird:{i}" for i in range(N)])  # stem:line
-        self.assertTrue(all(r["peak_vram_bytes"] is None for r in rows))  # CPU: null, not 0
+        has_cuda = go._torch_cuda() is not None
         cost = json.loads((Path(self.out) / "cost.json").read_text())
         self.assertEqual(set(cost), {"calls_per_q", "tokens_per_q", "latency_median_s", "latency_p90_s",
                                      "peak_vram_gb", "ex_per_gb", "ex_per_s"})
-        self.assertIsNone(cost["peak_vram_gb"])
-        self.assertIsNone(cost["ex_per_gb"])
+        if has_cuda:
+            self.assertTrue(all(isinstance(r["peak_vram_bytes"], int) and r["peak_vram_bytes"] >= 0 for r in rows))
+            self.assertIsInstance(cost["peak_vram_gb"], float)
+        else:
+            self.assertTrue(all(r["peak_vram_bytes"] is None for r in rows))  # CPU: null, not 0
+            self.assertIsNone(cost["peak_vram_gb"])
+            self.assertIsNone(cost["ex_per_gb"])
         self.assertEqual(cost["tokens_per_q"], 15)
         self.assertEqual(cost["calls_per_q"], 1)
 
@@ -148,6 +153,20 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(m["ex"], 0.0)
         rows = [json.loads(l) for l in (Path(self.out) / "predictions.jsonl").read_text().splitlines()]
         self.assertTrue(all(r["exec_ok"] is False for r in rows))
+
+    def test_schema_fn_only_receives_allowed_fields(self):
+        seen_rows = []
+
+        def spy_schema(row, row_id):
+            seen_rows.append(dict(row))
+            return full_fn(row, row_id)
+
+        self.run_eval(lambda q, s, e: result(""), schema_fn=spy_schema)
+        self.assertEqual(len(seen_rows), N)
+        for r in seen_rows:
+            self.assertTrue(set(r) <= {"question", "db_id", "evidence"})
+            self.assertNotIn("SQL", r)
+            self.assertNotIn("sql", r)
 
     def test_generator_never_sees_gold(self):
         seen = []
