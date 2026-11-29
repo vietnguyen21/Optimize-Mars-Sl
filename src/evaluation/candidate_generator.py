@@ -14,10 +14,21 @@ class PromptTooLongError(ValueError):
 ANSWER_STOP = "</answer>"
 
 
+def answer_stopping_criteria(tokenizer):
+    """Stopping criteria for the first </answer>; build once and reuse.
+
+    generate(stop_strings=...) rebuilds StopStringCriteria on every call, which re-reads the full vocab.
+    None for a tokenizer without a vocab (test fakes): answer_stop_length still trims at </answer>."""
+    if not hasattr(tokenizer, "get_vocab"):
+        return None
+    from transformers import StoppingCriteriaList, StopStringCriteria
+    return StoppingCriteriaList([StopStringCriteria(tokenizer=tokenizer, stop_strings=[ANSWER_STOP])])
+
+
 def answer_stop_length(tokenizer, generated):
     """Length and text of `generated` up to and including the first EOS or the token completing </answer>.
 
-    stop_strings already stops generate() there; this also trims a backend that returns more tokens."""
+    The stopping criterion already stops generate() there; this also trims a backend that returns more tokens."""
     ids = generated.tolist()
     eos = tokenizer.eos_token_id
     n = ids.index(eos) + 1 if eos in ids else len(ids)
@@ -73,6 +84,7 @@ class CandidateGenerator:
                                  f"select {found} explicitly to use it")
         self.model = model
         self.tokenizer = tokenizer
+        self._answer_stopping = None  # built on the first real generate
         self.default_num_candidates = default_num_candidates
         self.default_temperature = default_temperature
         self.default_top_p = default_top_p
@@ -157,6 +169,8 @@ class CandidateGenerator:
         # reweight tokens: greedy stays the argmax and logprobs stay honest.
         sampling = dict(do_sample=False, repetition_penalty=1.0) if temperature == 0 else dict(
             do_sample=True, temperature=temperature, top_p=top_p, top_k=top_k, repetition_penalty=1.0)
+        if self._answer_stopping is None:
+            self._answer_stopping = answer_stopping_criteria(self.tokenizer)
         candidates = []
         for idx in range(num_candidates):
             generation_args = {}
@@ -171,7 +185,7 @@ class CandidateGenerator:
                     num_return_sequences=1, **sampling,
                     pad_token_id=self.tokenizer.pad_token_id,
                     eos_token_id=self.tokenizer.eos_token_id,
-                    stop_strings=[ANSWER_STOP], tokenizer=self.tokenizer,
+                    stopping_criteria=self._answer_stopping,
                     output_scores=True, return_dict_in_generate=True,
                     **generation_args,
                 )

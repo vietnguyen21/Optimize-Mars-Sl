@@ -182,6 +182,7 @@ class TestStopAtAnswer(unittest.TestCase):
     def run_generate(self, suffix):
         import torch
         from types import SimpleNamespace
+        from unittest import mock
 
         pieces = self.PIECES
 
@@ -212,11 +213,21 @@ class TestStopAtAnswer(unittest.TestCase):
                 return -torch.arange(1.0, len(scores) + 1)[None, :]  # -1, -2, ... per step
 
         tok, model = Tok(), Model()
-        candidate = CandidateGenerator(model=model, tokenizer=tok).generate("Q", num_candidates=1, temperature=0)[0]
-        call = model.calls[0]
-        self.assertEqual(call["stop_strings"], ["</answer>"])
-        self.assertIs(call["tokenizer"], tok)
-        self.assertEqual(call["eos_token_id"], 9)
+        criteria = object()
+        generator = CandidateGenerator(model=model, tokenizer=tok)
+        # Patch the module CandidateGenerator really uses (other tests may reload src.evaluation).
+        with mock.patch.dict(CandidateGenerator._generate_with_model.__globals__,
+                             answer_stopping_criteria=mock.Mock(return_value=criteria)):
+            stop = CandidateGenerator._generate_with_model.__globals__["answer_stopping_criteria"]
+            candidate = generator.generate("Q", num_candidates=1, temperature=0)[0]
+            generator.generate("Q", num_candidates=2, temperature=0.7)
+        stop.assert_called_once_with(tok)  # built once per generator, not per generate call
+        self.assertEqual(len(model.calls), 3)
+        for call in model.calls:
+            self.assertIs(call["stopping_criteria"], criteria)
+            self.assertNotIn("stop_strings", call)
+            self.assertNotIn("tokenizer", call)
+            self.assertEqual(call["eos_token_id"], 9)
         return candidate
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")

@@ -85,6 +85,7 @@ class StopAtAnswerTest(unittest.TestCase):
 
     def run_generate(self, suffix):
         import torch
+        from unittest import mock
 
         pieces = self.PIECES
 
@@ -112,11 +113,19 @@ class StopAtAnswerTest(unittest.TestCase):
                 return torch.cat([kwargs["input_ids"], torch.tensor([suffix])], dim=1)
 
         tok, model = Tok(), Model()
-        out = go.make_hf_generate_fn(model, tok)("Q", "CREATE TABLE t (a INT);", "")
-        call = model.calls[0]
-        self.assertEqual(call["stop_strings"], ["</answer>"])
-        self.assertIs(call["tokenizer"], tok)
-        self.assertEqual(call["eos_token_id"], 9)
+        criteria = object()
+        with mock.patch("src.evaluation.candidate_generator.answer_stopping_criteria",
+                        return_value=criteria) as stop:
+            generate = go.make_hf_generate_fn(model, tok)
+            out = generate("Q", "CREATE TABLE t (a INT);", "")
+            self.assertEqual(generate("Q", "CREATE TABLE t (a INT);", ""), out)
+        stop.assert_called_once_with(tok)  # built once per generate fn, not per call
+        self.assertEqual(len(model.calls), 2)
+        for call in model.calls:
+            self.assertIs(call["stopping_criteria"], criteria)
+            self.assertNotIn("stop_strings", call)
+            self.assertNotIn("tokenizer", call)
+            self.assertEqual(call["eos_token_id"], 9)
         return out
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")

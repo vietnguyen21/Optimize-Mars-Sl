@@ -184,7 +184,7 @@ def make_hf_generate_fn(model, tokenizer, prompt_format: str = "v2", max_prompt_
     Mirrors the greedy branch of CandidateGenerator._generate_with_model (do_sample=False,
     repetition_penalty=1.0). An overlong prompt is not generated: it is returned as overlength."""
     import torch
-    from src.evaluation.candidate_generator import ANSWER_STOP, answer_stop_length
+    from src.evaluation.candidate_generator import answer_stop_length, answer_stopping_criteria
     from src.training.runtime import build_prompt
     found = getattr(model, "_prompt_format", None)
     if found is None and hasattr(model, "peft_config"):
@@ -194,6 +194,7 @@ def make_hf_generate_fn(model, tokenizer, prompt_format: str = "v2", max_prompt_
     model.eval()
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     target_device = next(model.parameters()).device
+    stopping = answer_stopping_criteria(tokenizer)
 
     def generate(question: str, schema: str, evidence: str) -> Dict[str, Any]:
         prompt = build_prompt(question, schema, evidence, prompt_format=prompt_format)
@@ -205,8 +206,7 @@ def make_hf_generate_fn(model, tokenizer, prompt_format: str = "v2", max_prompt_
         with torch.inference_mode():
             out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
                                  repetition_penalty=1.0, pad_token_id=pad_id,
-                                 eos_token_id=tokenizer.eos_token_id,
-                                 stop_strings=[ANSWER_STOP], tokenizer=tokenizer)
+                                 eos_token_id=tokenizer.eos_token_id, stopping_criteria=stopping)
         generated = out[0, n_in:]
         n_out, text = answer_stop_length(tokenizer, generated)
         sql = extract_sql_from_generation(text)
