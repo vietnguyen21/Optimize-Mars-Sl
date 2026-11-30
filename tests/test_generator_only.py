@@ -139,6 +139,34 @@ class StopAtAnswerTest(unittest.TestCase):
         self.assertEqual(self.run_generate([5, 6, 6])["tokens_out"], 3)
 
 
+@unittest.skipUnless(all(importlib.util.find_spec(m) for m in ("torch", "tokenizers", "transformers")),
+                     "torch/tokenizers/transformers not installed")
+class AnswerStoppingCriteriaTest(unittest.TestCase):
+    """The real answer_stopping_criteria (no mock) with an offline in-memory tokenizer (T37)."""
+
+    def test_real_builder_fires_on_answer_close(self):
+        import torch
+        from tokenizers import Tokenizer, decoders, models
+        from transformers import PreTrainedTokenizerFast, StoppingCriteriaList
+        from src.evaluation.candidate_generator import answer_stopping_criteria
+
+        # "abcdef" is the static prefix StopStringCriteria uses to clean the vocab; Fuse joins without spaces.
+        vocab = {"[PAD]": 0, "abcdef": 1, "<answer>": 2, "SELECT": 3, "1": 4, "</": 5, "answer>": 6, "</answer>": 7}
+        backend = Tokenizer(models.WordLevel(vocab, unk_token="[PAD]"))
+        backend.decoder = decoders.Fuse()
+        tok = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="[PAD]")
+
+        criteria = answer_stopping_criteria(tok)
+        self.assertIsInstance(criteria, StoppingCriteriaList)
+        ids = torch.tensor([[2, 3, 4, 5, 6],   # "</" + "answer>" completes the stop string
+                            [2, 3, 4, 0, 7],   # single "</answer>" token
+                            [2, 3, 4, 5, 3],   # "</" but no "answer>"
+                            [2, 3, 4, 3, 4]])  # no stop string at all
+        # StopStringCriteria returns one bool per batch row.
+        done = criteria(ids, torch.zeros(4, 1))
+        self.assertEqual([bool(x) for x in done], [True, True, False, False])
+
+
 class StatsTest(unittest.TestCase):
     def test_p90_is_ceil_09n_th_value(self):
         self.assertEqual(go.percentile_ceil(list(range(1, 11))), 9)   # ceil(9.0) = 9th
