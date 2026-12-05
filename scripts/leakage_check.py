@@ -20,12 +20,13 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from filter_arctic import read_rows, row_id  # noqa: E402
+from filter_arctic import SEED, environment, read_rows, row_id  # noqa: E402
 
 MAX_EXAMPLES = 50
 
@@ -51,6 +52,31 @@ def schema_ddl(db_path: str) -> str:
     finally:
         conn.close()
     return "\n\n".join(r[0].strip() + ";" for r in rows)
+
+
+def table_columns(db_path: str) -> frozenset:
+    """Lower-case "table.column" names of a database (every table in sqlite_master)."""
+    conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True)
+    try:
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        return frozenset(f"{t}.{r[1]}".lower() for t in tables
+                         for r in conn.execute(f'PRAGMA table_info("{t}")'))
+    finally:
+        conn.close()
+
+
+def schema_overlap(db_dir: str, train_dbs, eval_dbs, top: int = 5) -> List[Dict]:
+    """Most similar (train database, eval database) pairs by Jaccard of "table.column" names.
+
+    Only reported (not part of QUC 11, nothing is dropped). Moved from the W1 notebook (QA-T18-02)."""
+    cols = {db: table_columns(os.path.join(db_dir, f"{db}.sqlite")) for db in set(train_dbs) | set(eval_dbs)}
+    pairs = []
+    for a in sorted(train_dbs):
+        for b in sorted(eval_dbs):
+            union = len(cols[a] | cols[b])
+            pairs.append((len(cols[a] & cols[b]) / union if union else 0.0, a, b))
+    pairs.sort(key=lambda x: (-x[0], x[1], x[2]))
+    return [{"train_db": a, "eval_db": b, "jaccard_table_column": round(j, 3)} for j, a, b in pairs[:top]]
 
 
 def _near_dups(train: List[Dict], train_ids: List[str], ev: List[Dict], ev_ids: List[str], t: float) -> List[Dict]:
@@ -91,12 +117,14 @@ def _gold_in_prompt(rows: List[Dict], ids: List[str], db_dir: Optional[str], cac
     return hits
 
 
-def leakage_report(train_path, eval_paths, near_dup_threshold=0.9, db_dir=None) -> dict:
+def leakage_report(train_path, eval_paths, near_dup_threshold=0.9, db_dir=None, seed=SEED) -> dict:
     """Fields of QUC 11: pairs_checked, exact_question_dup, exact_sql_dup, near_dup_threshold,
-    near_dups[], gold_in_prompt_hits; plus per-file counts and examples.
+    near_dups[], gold_in_prompt_hits; plus per-file counts, examples, seed, commit, python, sqlite, wall_s.
 
-    db_dir is optional: rows without a "schema" field get the DDL of their database from it.
+    db_dir is optional: rows without a "schema" field get the DDL of their database from it, and
+    schema_overlap_top compares train databases with the non-test eval databases.
     Without db_dir such rows are checked on question + evidence only (schema_checked = false)."""
+    t0 = time.time()
     train = read_rows(train_path)
     train_ids = [row_id(train_path, i) for i in range(len(train))]
     q_index, s_index = defaultdict(list), defaultdict(list)
@@ -118,6 +146,7 @@ def leakage_report(train_path, eval_paths, near_dup_threshold=0.9, db_dir=None) 
     report["gold_in_prompt_hits"] += len(hits)
     report["gold_in_prompt_examples"] += hits[:MAX_EXAMPLES]
 
+    eval_dbs = set()
     for path in eval_paths:
         ev = read_rows(path)
         ev_ids = [row_id(path, i) for i in range(len(ev))]
@@ -143,6 +172,16 @@ def leakage_report(train_path, eval_paths, near_dup_threshold=0.9, db_dir=None) 
                              "eval_db": ev[k]["db_id"], "question": ev[k]["question"], "sql": gold_sql(ev[k])}
                             for j, k in pairs[:max(room, 0)]]
         report["gold_in_prompt_examples"] += hits[:max(MAX_EXAMPLES - len(report["gold_in_prompt_examples"]), 0)]
+        if not is_test:
+            eval_dbs |= {r["db_id"] for r in ev}
+    if db_dir:
+        have = lambda dbs: {db for db in dbs if os.path.isfile(os.path.join(db_dir, f"{db}.sqlite"))}  # noqa: E731
+        train_dbs = {r["db_id"] for r in train}
+        report["schema_overlap_top"] = schema_overlap(db_dir, have(train_dbs), have(eval_dbs))
+        report["schema_overlap_missing_dbs"] = sorted((train_dbs | eval_dbs) - have(train_dbs | eval_dbs))
+    report["seed"] = seed
+    report.update(environment())
+    report["wall_s"] = round(time.time() - t0)
     return report
 
 
@@ -152,9 +191,10 @@ def main():
     p.add_argument("--eval", nargs="+", required=True)
     p.add_argument("--db_dir")
     p.add_argument("--threshold", type=float, default=0.9)
+    p.add_argument("--seed", type=int, default=SEED)
     p.add_argument("--out", required=True)
     a = p.parse_args()
-    rep = leakage_report(a.train, a.eval, a.threshold, db_dir=a.db_dir)
+    rep = leakage_report(a.train, a.eval, a.threshold, db_dir=a.db_dir, seed=a.seed)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w", encoding="utf-8", newline="\n") as f:
         json.dump(rep, f, ensure_ascii=False, indent=2)

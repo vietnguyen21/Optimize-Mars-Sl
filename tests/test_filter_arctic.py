@@ -152,6 +152,50 @@ class FilterArcticTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             fa.read_rows(str(self.train))
 
+    def test_summary_written_by_script(self):
+        summary, _ = self.run_filter()
+        self.assertEqual(summary["seed"], 42, "QA-T18-04")
+        for key in ("commit", "python", "sqlite", "wall_s", "train_sha256", "execute"):
+            self.assertIn(key, summary, "QA-T18-02: no field is added by the notebook")
+        self.assertEqual(summary["sqlite"], sqlite3.sqlite_version)
+        self.assertEqual(summary["train_sha256"], fa.sha256_file(str(self.train)))
+
+    def test_by_db_lists_every_database(self):
+        rows = ROWS + [dict(ROWS[3], db_id=f"db{k}") for k in range(7)]  # 7 more databases with one error each
+        write_jsonl(self.train, rows)
+        for k in range(7):
+            sqlite3.connect(self.db_dir / f"db{k}.sqlite").close()
+        summary, _ = self.run_filter()
+        by_db = summary["by_db"]
+        self.assertEqual(len(by_db), 8, "all databases, not a top 5 (QA-T18-05)")
+        self.assertEqual(sum(v["error"] for v in by_db.values()), summary["n_error"])
+        self.assertEqual(sum(v["total"] for v in by_db.values()), summary["n_total"] - summary["n_kept"])
+        self.assertEqual(next(iter(by_db)), "mini", "most dropped first")
+        self.assertEqual(sum(summary["error_kinds"].values()), summary["n_error"])
+
+    def test_write_filtered_needs_train_ids(self):
+        self.run_filter()
+        rows = fa.read_rows(str(self.out))
+        for bad in ("sft_train:1", "cal_b:1", "1", "train:x", "train:-1"):
+            other = Path(self.tmp.name) / "bad_filter.jsonl"
+            write_jsonl(other, [dict(rows[0], question_id=bad)])
+            with self.assertRaises(ValueError, msg=bad):
+                fa.write_filtered(str(self.train), str(other), str(Path(self.tmp.name) / "o.jsonl"))
+
+    def test_run_all_writes_everything(self):
+        data = Path(self.tmp.name)
+        for stem, key in (("sft_train", "answer"), ("grpo_train", "SQL")):
+            write_jsonl(data / f"{stem}.jsonl", [{"db_id": r["db_id"], "question": r["question"], key: r["SQL"]} for r in ROWS])
+        out, big = data / "runs" / "filter", data / "big"
+        summary = fa.run_all(str(data), str(self.db_dir), str(out), str(big), timeout_s=0.05)
+        saved = json.loads((out / "arctic_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, summary)
+        self.assertEqual({k: v["n"] for k, v in saved["filtered"].items()}, {"train": 3, "sft_train": 3, "grpo_train": 3})
+        self.assertTrue((out / "train_filtered.jsonl").exists())
+        self.assertTrue((big / "sft_train_filtered.jsonl").exists())
+        self.assertTrue((out / "arctic_filter_errors.jsonl").exists())
+        self.assertEqual(saved["filtered"]["sft_train"]["sha256"], fa.sha256_file(str(big / "sft_train_filtered.jsonl")))
+
     def test_missing_database_stops(self):
         write_jsonl(self.train, [dict(ROWS[0], db_id="absent")])
         with self.assertRaises(FileNotFoundError):

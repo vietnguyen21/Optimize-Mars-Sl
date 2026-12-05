@@ -1,4 +1,4 @@
-"""Arctic filter for the training split (S2, W1).
+"""Arctic filter for the training split (S2.1, updated in S2.2).
 
 Runs every gold SQL of train.jsonl once on its database and lists the questions to drop:
   empty  the gold query returns 0 rows (one row of NULLs is not empty, U12)
@@ -11,6 +11,8 @@ Filtered files keep the original row id in question_id.
   python scripts/filter_arctic.py --train <DATA>/train.jsonl --db_dir /content/bird_db \
       --out runs/m2-data-seed42/filter/arctic_filter.jsonl
   python scripts/filter_arctic.py --apply <DATA>/sft_train.jsonl --filter .../arctic_filter.jsonl --out F
+  python scripts/filter_arctic.py --data <DATA> --db_dir /content/bird_db --out_dir runs/m2-data-seed42/filter
+      (everything: filter, the three filtered train files and arctic_summary.json)
 """
 
 import argparse
@@ -18,14 +20,21 @@ import hashlib
 import importlib.util
 import json
 import os
+import platform
+import sqlite3
+import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional
 
 REASONS = ("empty", "slow", "error")
 FIELDS = ("question_id", "db_id", "reason", "gold_runtime_s", "n_rows", "gold_runtime_rerun_s")
 INTERRUPTED = "interrupted"
+SEED = 42  # QUC 4: data sampling seed; the filter itself is deterministic, the seed is recorded (QA-T18-04)
+TRAIN_FILES = ("train", "sft_train", "grpo_train")
+EXECUTE = "src/evaluation/metrics.py execute_query_safely, timeout {t} s, 1 rerun if interrupted (U33)"
 
 
 def _load_execute():
@@ -73,6 +82,30 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def environment(repo: Optional[str] = None) -> Dict:
+    """commit, python and sqlite of this run, written by the script itself (QA-T18-02).
+
+    commit is HEAD of the repo holding this file (the BASE checkout on Colab); None outside git."""
+    repo = repo or str(Path(__file__).resolve().parents[1])
+    try:
+        commit = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True,
+                                text=True, check=True).stdout.strip() or None
+    except (OSError, subprocess.CalledProcessError):
+        commit = None
+    return {"commit": commit, "python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
+
+
+def by_db(dropped: List[Dict]) -> Dict[str, Dict[str, int]]:
+    """Every database with dropped questions: {db_id: {empty, slow, error, total}}, most dropped first.
+
+    All databases are listed, not a top-k, so the counts add up to the totals (QA-T18-05)."""
+    counts = Counter((d["db_id"], d["reason"]) for d in dropped)
+    out = {db: {r: counts[(db, r)] for r in REASONS} for db in sorted({d["db_id"] for d in dropped})}
+    for v in out.values():
+        v["total"] = sum(v[r] for r in REASONS)
+    return dict(sorted(out.items(), key=lambda kv: (-kv[1]["total"], kv[0])))
+
+
 def _run(sql: str, db_path: str, timeout_s: float):
     """One timed call of execute_query_safely: (ok, rows_or_error, seconds)."""
     t0 = time.perf_counter()
@@ -98,12 +131,14 @@ def _progress_header(train_path: str, timeout_s: float, limit: Optional[int]) ->
     return {"_header": True, "train_sha256": sha256_file(train_path), "timeout_s": timeout_s, "limit": limit}
 
 
-def filter_arctic(train_path, db_dir, out_path, timeout_s=5.0, limit=None) -> dict:
+def filter_arctic(train_path, db_dir, out_path, timeout_s=5.0, limit=None, seed=SEED) -> dict:
     """Chạy gold từng dòng, ghi arctic_filter.jsonl chỉ gồm câu bị loại;
-    trả {"n_total", "n_empty", "n_slow", "n_error", "n_kept"}.
+    trả {"n_total", "n_empty", "n_slow", "n_error", "n_kept", ...} kèm seed, wall_s, commit, python, sqlite
+    và số câu bị loại theo từng database (by_db).
 
     Progress goes to <out_path>.progress.jsonl after every question, so a disconnected runtime
     resumes where it stopped (same train file and timeout only). It is deleted when the run ends."""
+    t_call = time.time()
     rows = read_rows(train_path)
     if limit is not None:
         rows = rows[:limit]
@@ -116,6 +151,7 @@ def filter_arctic(train_path, db_dir, out_path, timeout_s=5.0, limit=None) -> di
     progress_path = out_path + ".progress.jsonl"
     header = _progress_header(train_path, timeout_s, limit)
     done: Dict[int, Dict] = {}
+    resumed = 0
     if os.path.exists(progress_path):
         saved = []
         for line in Path(progress_path).read_bytes().split(b"\n"):
@@ -127,6 +163,7 @@ def filter_arctic(train_path, db_dir, out_path, timeout_s=5.0, limit=None) -> di
             raise SystemExit(f"{progress_path} belongs to another run (train file, timeout or limit differ). "
                              "Delete it to start again.")
         done = {r["i"]: r for r in saved[1:] if isinstance(r.get("i"), int) and 0 <= r["i"] < len(rows)}
+        resumed = len(done)
         print(f"resume: {len(done)}/{len(rows)} questions already checked")
 
     with open(progress_path, "w", encoding="utf-8", newline="\n") as prog:
@@ -174,21 +211,34 @@ def filter_arctic(train_path, db_dir, out_path, timeout_s=5.0, limit=None) -> di
     summary["near_threshold_3_to_5s"] = sum(3.0 <= done[i]["gold_runtime_s"] < timeout_s and done[i]["reason"] is None
                                             for i in range(len(rows)))
     summary["timeout_s"] = timeout_s
+    summary["seed"] = seed
+    summary["train_file"] = Path(train_path).name
+    summary["train_sha256"] = header["train_sha256"]
+    summary["limit"] = limit
+    summary["by_db"] = by_db(dropped)
+    summary["error_kinds"] = dict(Counter(e["error"].split(":")[0] for e in errors).most_common())
+    summary.update(environment())
+    summary["execute"] = EXECUTE.format(t=timeout_s)
+    summary["resumed"] = resumed  # questions taken from the progress file of an earlier, cut session
+    summary["wall_s"] = round(time.time() - t_call)  # this call only
     os.remove(progress_path)
     return summary
 
 
-def write_filtered(src_path, filter_path, out_path) -> int:
+def write_filtered(src_path, filter_path, out_path, filter_stem="train") -> int:
     """Giữ các dòng không bị loại; thêm question_id = row id của file src (QUC §3.4).
 
     The filter holds train:<i>; the same i is dropped from src (train, sft_train or grpo_train,
-    which share line order). db_id of every dropped line is checked against src. Returns lines kept."""
+    which share line order). Every filter id must be "train:<i>" (QA-T18-06), and db_id of
+    every dropped line is checked against src. Returns lines kept."""
     rows = read_rows(src_path)
     drop: Dict[int, str] = {}
     for d in read_rows(filter_path):
         stem, _, idx = d["question_id"].rpartition(":")
+        if stem != filter_stem or not idx.isdigit():
+            raise ValueError(f"filter id {d['question_id']!r} is not {filter_stem}:<i> (QUC 3.4)")
         i = int(idx)
-        if not stem or i in drop or not 0 <= i < len(rows):
+        if i in drop or not 0 <= i < len(rows):
             raise ValueError(f"bad or repeated question_id in filter: {d['question_id']}")
         if rows[i]["db_id"] != d["db_id"]:
             raise ValueError(f"{src_path} line {i} is {rows[i]['db_id']}, filter says {d['db_id']}: line order differs")
@@ -208,20 +258,54 @@ def write_filtered(src_path, filter_path, out_path) -> int:
     return kept
 
 
+def run_all(data_dir, db_dir, out_dir, big_dir=None, timeout_s=5.0, limit=None, seed=SEED) -> dict:
+    """The whole S2 filter step, written by this script (QA-T18-02): arctic_filter.jsonl (+ _errors),
+    <name>_filtered.jsonl for the three train files, and arctic_summary.json.
+
+    train_filtered.jsonl goes to out_dir; sft/grpo (about 40 MB each) to big_dir (default out_dir).
+    With limit (a quick try) only the filter and a *_limit<N> summary are written.
+    Returns the summary written to arctic_summary.json."""
+    out_dir, big_dir = Path(out_dir), Path(big_dir or out_dir)
+    tag = "" if limit is None else f"_limit{limit}"
+    filter_path = out_dir / f"arctic_filter{tag}.jsonl"
+    summary = filter_arctic(os.path.join(data_dir, "train.jsonl"), db_dir, str(filter_path), timeout_s, limit, seed)
+    if limit is None:
+        big_dir.mkdir(parents=True, exist_ok=True)
+        filtered = {}
+        for stem in TRAIN_FILES:
+            out = (out_dir if stem == "train" else big_dir) / f"{stem}_filtered.jsonl"
+            n = write_filtered(os.path.join(data_dir, f"{stem}.jsonl"), str(filter_path), str(out))
+            filtered[stem] = {"file": out.name, "n": n, "sha256": sha256_file(str(out)),
+                              "mb": round(out.stat().st_size / 2 ** 20, 1)}
+        if {v["n"] for v in filtered.values()} != {summary["n_kept"]}:
+            raise ValueError(f"filtered files differ from n_kept {summary['n_kept']}: {filtered}")
+        summary["filtered"] = filtered
+    out = out_dir / f"arctic_summary{tag}.json"
+    out.write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n", encoding="utf-8", newline="\n")
+    return summary
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--data", help="data/ folder: run everything (filter, filtered files, summary) into --out_dir")
+    p.add_argument("--out_dir")
+    p.add_argument("--big_dir", help="where the sft/grpo filtered files go (default --out_dir)")
+    p.add_argument("--seed", type=int, default=SEED)
     p.add_argument("--train", help="train.jsonl to filter")
     p.add_argument("--db_dir", default="/content/bird_db")
     p.add_argument("--apply", help="write a filtered copy of this file instead of running gold")
     p.add_argument("--filter", help="arctic_filter.jsonl, with --apply")
-    p.add_argument("--out", required=True)
+    p.add_argument("--out")
     p.add_argument("--timeout_s", type=float, default=5.0)
     p.add_argument("--limit", type=int)
     a = p.parse_args()
-    if a.apply:
+    if a.data:
+        s = run_all(a.data, a.db_dir, a.out_dir, a.big_dir, a.timeout_s, a.limit, a.seed)
+        print(json.dumps({k: v for k, v in s.items() if k != "by_db"}))
+    elif a.apply:
         print(json.dumps({"kept": write_filtered(a.apply, a.filter, a.out)}))
     else:
-        print(json.dumps(filter_arctic(a.train, a.db_dir, a.out, a.timeout_s, a.limit)))
+        print(json.dumps(filter_arctic(a.train, a.db_dir, a.out, a.timeout_s, a.limit, a.seed)))
 
 
 if __name__ == "__main__":

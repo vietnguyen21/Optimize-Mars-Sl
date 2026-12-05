@@ -97,6 +97,31 @@ class LeakageTest(unittest.TestCase):
     def test_shared_db_ids_listed(self):
         self.assertEqual(self.report()["eval_files"]["cal_b.jsonl"]["shared_db_ids"], [])
 
+    def test_seed_and_environment_written_by_script(self):
+        r = self.report()
+        self.assertEqual(r["seed"], 42, "QA-T18-04")
+        for key in ("commit", "python", "sqlite", "wall_s"):
+            self.assertIn(key, r, "QA-T18-02: no field is added by the notebook")
+        self.assertEqual(r["sqlite"], sqlite3.sqlite_version)
+        self.assertNotIn("schema_overlap_top", r, "needs db_dir")
+
+    def test_schema_overlap_from_script(self):
+        db_dir = Path(self.tmp.name) / "db"
+        db_dir.mkdir()
+        for db, ddl in (("a", "CREATE TABLE book (id INTEGER, title TEXT); CREATE TABLE car (name TEXT)"),
+                        ("b", "CREATE TABLE Book (ID INTEGER, title TEXT)"),
+                        ("c", "CREATE TABLE book (id INTEGER)")):
+            conn = sqlite3.connect(db_dir / f"{db}.sqlite")
+            conn.executescript(ddl)
+            conn.close()
+        r = self.report(db_dir=str(db_dir))
+        # a = {book.id, book.title, car.name}, b = {book.id, book.title} (lower case): 2/3.
+        # c is only in test.jsonl (BIRD-dev, text only), so it is not compared.
+        self.assertEqual(r["schema_overlap_top"], [{"train_db": "a", "eval_db": "b", "jaccard_table_column": 0.667}])
+        self.assertEqual(r["schema_overlap_missing_dbs"], [])
+        (db_dir / "b.sqlite").unlink()
+        self.assertEqual(self.report(db_dir=str(db_dir))["schema_overlap_missing_dbs"], ["b"])
+
 
 if __name__ == "__main__":
     unittest.main()
