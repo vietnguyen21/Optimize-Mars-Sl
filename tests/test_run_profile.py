@@ -102,6 +102,40 @@ class RunProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected 662"):
             self.run_profile(FakeGenerator())
 
+    def sprime_fn(self, ids):
+        from src.evaluation.generator_only import load_sprime, make_sprime_schema_fn
+        path = Path(self.tmp.name) / "s_prime_cal_a.jsonl"
+        rows = [{"question_id": f"retrieval_dev:{i}", "db_id": "financial_mini", "tables": ["clients", "accounts"]}
+                for i in ids]
+        path.write_bytes("".join(json.dumps(r) + "\n" for r in rows).encode("utf-8"))
+        return make_sprime_schema_fn(load_sprime(path), DB_DIR)
+
+    def test_sprime_schema_and_path(self):
+        gen = FakeGenerator()
+        with mock.patch.object(profile_pipeline, "torch", None):
+            self.rp.run_profile(self.data, DB_DIR, gen, self.out, "B1", "abc123", "sprime",
+                                self.sprime_fn(range(662)))
+        self.assertEqual(len(gen.calls), 53)
+        for question, schema, _ in gen.calls:
+            self.assertEqual(schema.count("CREATE TABLE"), 2)
+            self.assertIn("clients", schema)
+            self.assertIn("accounts", schema)
+            for absent in ("districts", "cards", "transactions"):
+                self.assertNotIn(f"CREATE TABLE {absent}", schema)
+            self.assertNotIn("GOLD_SQL", question + schema)
+        self.assertTrue((self.out / "cal_a300" / "sprime" / "profile.json").exists())
+        self.assertFalse((self.out / "cal_a300" / "full").exists())
+
+    def test_sprime_missing_id_raises(self):
+        ids = [i for i in range(662) if i != self.cal300[0]]
+        with mock.patch.object(profile_pipeline, "torch", None), self.assertRaisesRegex(ValueError, "No S' entry"):
+            self.rp.run_profile(self.data, DB_DIR, FakeGenerator(), self.out, "B1", "abc123", "sprime",
+                                self.sprime_fn(ids))
+        self.assertFalse(self.rp.profile_path(self.out, "sprime").exists())
+
+    def test_default_path_is_full(self):
+        self.assertEqual(self.rp.profile_path(self.out), self.out / "cal_a300" / "full" / "profile.json")
+
 
 if __name__ == "__main__":
     unittest.main()
