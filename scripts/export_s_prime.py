@@ -75,14 +75,17 @@ def export_s_prime(
 
     embedding_model, checkpoint_label = load_embedding_model(retriever_checkpoint, allow_lexical)
 
-    input_file = Path(data_path)
-    with input_file.open("r", encoding="utf-8", newline="") as f:
-        raw_lines = [line.rstrip("\r\n") for line in f]
+    # Tách dòng nghiêm ngặt theo ký tự LF (\n), tránh bị cắt nhầm nếu dữ liệu chứa ký tự \r lẻ ở giữa câu
+    raw_text = Path(data_path).read_bytes().decode("utf-8")
+    raw_lines = raw_text.split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+    raw_lines = [line.rstrip("\r") for line in raw_lines]
 
     if limit is not None:
         raw_lines = raw_lines[:limit]
 
-    file_stem = input_file.stem
+    file_stem = Path(data_path).stem
     db_cache = {}
     output_rows = []
     n_disconnected = 0
