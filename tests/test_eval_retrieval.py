@@ -46,7 +46,7 @@ class TestEvalRetrieval(unittest.TestCase):
             s_prime_path = Path(tmp) / "s_prime.jsonl"
             out_path = Path(tmp) / "retrieval_metrics.json"
 
-            # Câu 0: cần 2 cột trên 2 bảng; Câu 1: cần 2 cột trên 2 bảng
+            # Question 0: needs 2 columns on 2 tables; Question 1: needs 2 columns on 2 tables
             gold_rows = [
                 {
                     "db_id": "financial_mini",
@@ -68,7 +68,7 @@ class TestEvalRetrieval(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Câu 0 dự đoán đúng 100% và nối liền; Câu 1 chỉ trúng 1/2 cột, chọn 2 bảng nhưng rỗng join_edges
+            # Question 0 is 100% correct and connected; Question 1 hits only 1/2 columns, picks 2 tables but empty join_edges
             pred_rows = [
                 {
                     "question_id": "sample:0",
@@ -112,13 +112,13 @@ class TestEvalRetrieval(unittest.TestCase):
             self.assertEqual(saved, metrics)
             self.assertEqual(set(metrics.keys()), EXPECTED_METRIC_KEYS)
             self.assertEqual(metrics["n"], 2)
-            # Cả 2 câu đều có đủ 2 bảng đúng -> table_recall = 1.0, table_precision = 1.0
+            # Both questions have both gold tables -> table_recall = 1.0, table_precision = 1.0
             self.assertAlmostEqual(metrics["table_recall"], 1.0)
             self.assertAlmostEqual(metrics["table_precision"], 1.0)
-            # Câu 0 trúng 2/2 cột (1.0), Câu 1 trúng 1/2 cột (0.5) -> trung bình 0.75
+            # Question 0 hits 2/2 columns (1.0), Question 1 hits 1/2 columns (0.5) -> mean 0.75
             self.assertAlmostEqual(metrics["column_recall"], 0.75)
             self.assertAlmostEqual(metrics["column_precision"], 0.75)
-            # Câu 0 liên thông, Câu 1 đứt nối -> 0.5
+            # Question 0 connected, Question 1 disconnected -> 0.5
             self.assertAlmostEqual(metrics["join_connected_rate"], 0.5)
             self.assertAlmostEqual(metrics["mean_s_prime_cols"], 2.0)
 
@@ -155,7 +155,7 @@ class TestEvalRetrieval(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Thiếu checkpoint khi allow_lexical=False
+            # Missing checkpoint with allow_lexical=False
             with self.assertRaises(ValueError):
                 evaluate_s_prime(
                     data_path=str(data_path),
@@ -167,7 +167,7 @@ class TestEvalRetrieval(unittest.TestCase):
                     allow_lexical=False,
                 )
 
-            # Lệch question_id
+            # question_id mismatch
             with self.assertRaises(ValueError):
                 evaluate_s_prime(
                     data_path=str(data_path),

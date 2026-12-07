@@ -27,7 +27,7 @@ EXPECTED_KEYS = {
 
 
 class _FakeSentenceTransformer:
-    """Model giả lập offline dùng để kiểm tra nhánh dense không cần mạng hay GPU."""
+    """Offline fake model to test the dense branch without network or GPU."""
 
     def __init__(self, model_path, device="cpu"):
         self.model_path = model_path
@@ -39,7 +39,7 @@ class _FakeSentenceTransformer:
         vecs = []
         for text in texts:
             t_low = text.lower()
-            # Tạo vector 3 chiều ưu tiên chữ 'region', 'district', 'client'
+            # Build a 3-dim vector favoring the words 'region', 'district', 'client'
             v = [
                 1.0 if "client" in t_low else 0.1,
                 1.0 if "district" in t_low else 0.1,
@@ -55,7 +55,7 @@ class _FakeSentenceTransformer:
 
 
 class _TinyNumpyStub:
-    """Hỗ trợ chạy nhánh _retrieve_dense ngay cả trên môi trường bare Python chưa cài numpy."""
+    """Lets the _retrieve_dense branch run even on bare Python without numpy."""
 
     @staticmethod
     def dot(matrix, vec):
@@ -176,7 +176,7 @@ class TestExportSPrime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             in_path = Path(tmp) / "cr_sample.jsonl"
             out_path = Path(tmp) / "out.jsonl"
-            # JSON hợp lệ chứa byte \r trần bên trong chuỗi (hoặc khoảng trắng JSON), không phải \n
+            # Valid JSON with a bare \r byte inside a string (or as JSON whitespace), not \n
             payload = (
                 b'{"db_id": "financial_mini", "question": "How many clients?", '
                 b'\r "evidence": "Bohemia region"}\n'
@@ -243,7 +243,7 @@ class TestExportSPrime(unittest.TestCase):
 
             self.assertEqual(res["n"], 2)
             self.assertEqual(len(created_models), 1)
-            # 1 lần encode thẻ cột của financial_mini + 2 lần encode cho 2 câu hỏi
+            # 1 encode for financial_mini column cards + 2 encodes for the 2 questions
             self.assertEqual(len(created_models[0].encode_calls), 3)
 
             rows = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]

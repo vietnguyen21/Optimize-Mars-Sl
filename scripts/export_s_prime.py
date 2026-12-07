@@ -1,5 +1,5 @@
 """
-Xuất danh sách bảng và cột rút gọn (S') cho từng câu hỏi ra file .jsonl.
+Export the reduced tables and columns (S') for each question to a .jsonl file.
 """
 
 import argparse
@@ -21,7 +21,7 @@ from src.training.train_embedding import format_column_card_text
 
 
 def load_embedding_model(retriever_checkpoint, allow_lexical=False):
-    # Mở model embedding; nếu không truyền model thì chỉ cho chạy tiếp khi bật chế độ test allow_lexical
+    # Load the embedding model; without a model, only continue when the allow_lexical test mode is on
     if retriever_checkpoint:
         from sentence_transformers import SentenceTransformer
 
@@ -35,7 +35,7 @@ def load_embedding_model(retriever_checkpoint, allow_lexical=False):
 
 
 def get_or_create_db_cache(db_id, db_dir, embedding_model, top_k, db_cache):
-    # Mỗi Database chỉ đọc cấu trúc và tính vector cột 1 lần, lưu vào db_cache cho các câu hỏi sau dùng lại
+    # Read each database schema and embed its columns once, cache in db_cache for later questions
     if db_id in db_cache:
         return db_cache[db_id]
 
@@ -46,7 +46,7 @@ def get_or_create_db_cache(db_id, db_dir, embedding_model, top_k, db_cache):
 
     if embedding_model is not None:
         retriever.model = embedding_model
-        retriever.model_loaded = True  # Bắt buộc bật cờ này để retriever.retrieve() dùng vector thay vì tìm từ khóa
+        retriever.model_loaded = True  # Must be set so retriever.retrieve() uses vectors instead of keyword search
         card_texts = [format_column_card_text(card.model_dump()) for card in cards]
         retriever.card_vectors = embedding_model.encode(
             card_texts,
@@ -69,13 +69,13 @@ def export_s_prime(
     limit=None,
     allow_lexical=False,
 ) -> dict:
-    """Đọc file câu hỏi, lọc bảng/cột qua Retriever + Steiner Tree và ghi ra file .jsonl."""
+    """Read the question file, filter tables/columns via Retriever + Steiner Tree, and write a .jsonl file."""
     if not commit:
         raise ValueError("commit is required")
 
     embedding_model, checkpoint_label = load_embedding_model(retriever_checkpoint, allow_lexical)
 
-    # Tách dòng nghiêm ngặt theo ký tự LF (\n), tránh bị cắt nhầm nếu dữ liệu chứa ký tự \r lẻ ở giữa câu
+    # Split lines strictly on LF (\n) so a stray \r inside a question does not split it
     raw_text = Path(data_path).read_bytes().decode("utf-8")
     raw_lines = raw_text.split("\n")
     if raw_lines and raw_lines[-1] == "":
@@ -98,14 +98,14 @@ def export_s_prime(
             db_id, db_dir, embedding_model, top_k, db_cache
         )
 
-        # Bước 1: Chấm điểm chọn top_k cột gần với câu hỏi nhất
+        # Step 1: score columns and keep the top_k closest to the question
         _, selected_cols_by_table, _ = retriever.retrieve(
             question=row["question"],
             evidence=row.get("evidence", ""),
             top_k=top_k,
         )
 
-        # Bước 2: Dùng cây Steiner tự thêm bảng cầu nối và các cột khóa ngoại cần để JOIN
+        # Step 2: the Steiner tree adds bridge tables and the foreign-key columns needed for JOINs
         sub_schema = NodeWeightedSteinerTree(graph).build_compact_subschema(
             db_id, selected_cols_by_table, db_path
         )

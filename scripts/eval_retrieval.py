@@ -1,5 +1,5 @@
 """
-Đánh giá chất lượng lược đồ rút gọn S' (recall/precision bảng & cột, TPR@25, tỉ lệ JOIN liên thông, số cột trung bình).
+Evaluate the reduced schema S' (table & column recall/precision, TPR@25, JOIN connectivity rate, mean column count).
 """
 
 import argparse
@@ -16,7 +16,7 @@ from scripts.export_s_prime import get_or_create_db_cache, load_embedding_model
 
 
 def read_lf_jsonl(path) -> list:
-    # Tách dòng chuẩn theo ký tự LF (\n), giống hệt cách đọc trong export_s_prime.py
+    # Split lines strictly on LF (\n), same as the reader in export_s_prime.py
     raw_text = Path(path).read_bytes().decode("utf-8")
     lines = raw_text.split("\n")
     if lines and lines[-1] == "":
@@ -26,8 +26,8 @@ def read_lf_jsonl(path) -> list:
 
 def extract_gold_tables_and_columns(row: dict, db_tables_lower: set, db_cols_lower: set):
     """
-    Lấy danh sách bảng đúng và cột đúng từ câu SQL đáp án gốc.
-    Hỗ trợ sẵn trường positive_tables / positive_columns nếu chạy unit test không có sqlglot.
+    Get the gold tables and columns from the gold SQL.
+    Also accepts positive_tables / positive_columns fields so unit tests can run without sqlglot.
     """
     if "positive_columns" in row or "positive_tables" in row:
         cols = {c.lower() for c in row.get("positive_columns", []) if c.lower() in db_cols_lower}
@@ -72,7 +72,7 @@ def extract_gold_tables_and_columns(row: dict, db_tables_lower: set, db_cols_low
                     if candidate in db_cols_lower:
                         gold_columns.add(candidate)
 
-        # Xử lý SELECT * hoặc SELECT T1.* (không tính COUNT(*) là lấy toàn bộ cột)
+        # Handle SELECT * or SELECT T1.* (COUNT(*) does not count as selecting all columns)
         for projection in getattr(scope.expression, "selects", []):
             if isinstance(projection, exp.Star):
                 gold_columns.update(c for c in db_cols_lower if c.rsplit(".", 1)[0] in aliases.values())
@@ -86,8 +86,8 @@ def extract_gold_tables_and_columns(row: dict, db_tables_lower: set, db_cols_low
 
 def is_join_connected(tables: list, join_edges: list) -> bool:
     """
-    Kiểm tra các bảng trong S' có nối liền thành một cụm duy nhất qua join_edges hay không.
-    Nếu chỉ có 0 hoặc 1 bảng thì mặc nhiên là liên thông.
+    Check whether the tables in S' form one connected component via join_edges.
+    With 0 or 1 table it is connected by definition.
     """
     table_set = {t.lower() for t in tables}
     if len(table_set) <= 1:
@@ -130,7 +130,7 @@ def evaluate_s_prime(
     allow_lexical=False,
 ) -> dict:
     """
-    So sánh file s_prime_*.jsonl với câu hỏi/SQL gốc và ghi ra file retrieval_metrics.json.
+    Compare s_prime_*.jsonl with the gold questions/SQL and write retrieval_metrics.json.
     """
     if not commit or not str(commit).strip():
         raise ValueError("commit is required")
@@ -192,7 +192,7 @@ def evaluate_s_prime(
             col_recalls.append(c_hit / len(gold_cols))
             col_precisions.append(c_hit / len(pred_cols) if pred_cols else 0.0)
 
-            # TPR@25 của riêng bước Retriever (trước khi cây Steiner bù thêm cột khóa ngoại)
+            # Retriever-only TPR@25 (before the Steiner tree adds foreign-key columns)
             top_cards, _, _ = retriever.retrieve(
                 question=gold_row["question"],
                 evidence=gold_row.get("evidence", ""),
