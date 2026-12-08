@@ -328,12 +328,16 @@ def load_causal_model(model_name_or_path, adapter_path=None, training=False, dev
     use_cuda = str(device).startswith('cuda')
     if use_cuda and not torch.cuda.is_available():
         raise RuntimeError('CUDA requested but unavailable; use smoke mode or a GPU runtime')
-    options = dict(device_map={'': device}, attn_implementation='sdpa',
+    options = dict(attn_implementation='sdpa',
                    torch_dtype=torch.float16 if use_cuda else torch.float32)
     if use_cuda:
+        options['device_map'] = {'': device}
         options['quantization_config'] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4',
             bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float16)
     model = AutoModelForCausalLM.from_pretrained(model_name_or_path, **options, **base_options)
+    if not use_cuda:
+        # A CPU device_map lets peft re-dispatch the model to cuda:0 on a GPU host (QA-T46-11).
+        model.to(device)
     if use_cuda and training:
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True,
                                                 gradient_checkpointing_kwargs={'use_reentrant': False})
