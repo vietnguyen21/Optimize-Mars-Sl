@@ -226,6 +226,8 @@ def _run(data_path, db_dir, limit=None, gold_executor=None):
               "probe": {"n": n, "false_rejections": probe_rej, "frr": frr(probe_rej),
                         "frr_pct": 100.0 * frr(probe_rej), "by_error": dict(by_error)},
               "n_gold_failed": n_failed}
+    if limit is not None:
+        result["limit"] = limit
     return result, details
 
 

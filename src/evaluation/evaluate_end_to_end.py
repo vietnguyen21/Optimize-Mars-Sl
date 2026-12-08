@@ -19,6 +19,7 @@ from src.grammar import get_grammar_engine
 from src.grounding import (ColumnCardExtractor, SchemaGraphBuilder,
     NodeWeightedSteinerTree, LitESQLEmbeddingRetriever)
 from src.validation import PVSQLValidator, DBProbeEngine, LayaScorer, SecurityFilter, validate_candidate
+from src.validation.majority_vote import select_v0, majority_vote_v1, select_v2
 from src.training.runtime import load_records, resolve_db, dataset_fingerprint, seed_everything
 
 logger = logging.getLogger(__name__)
@@ -40,11 +41,15 @@ class EvaluationHarness:
                  grounding_device='cpu', retrieval_top_k=25,
                  max_new_tokens=256, max_prompt_length=2048,
                  constraint_mode='posthoc', seed=42, training_data_paths=None,
-                 prompt_format='v2', hard_gate=False):
-        if not dry_run and (not model_path or not decision_model_path):
+                 prompt_format='v2', hard_gate=False, validator_mode='full'):
+        if validator_mode not in {'full', 'v0', 'v1', 'v2'}:
+            raise ValueError("validator_mode must be one of 'full', 'v0', 'v1', 'v2'")
+        if not dry_run and (not model_path or (validator_mode in {'full', 'v2'} and not decision_model_path)):
             raise ValueError('Real evaluation requires model_path and decision_model_path; smoke runs require dry_run=True')
         if num_candidates < 1:
             raise ValueError('num_candidates must be positive')
+        if validator_mode == 'v0':
+            num_candidates, temperature = 1, 0.0
         self.db_dir, self.num_candidates, self.temperature = db_dir, num_candidates, temperature
         self.output_log_dir, self.output_report_dir = output_log_dir, output_report_dir
         self.model_path, self.decision_model_path = model_path, decision_model_path
@@ -54,6 +59,7 @@ class EvaluationHarness:
         self.prompt_format = prompt_format
         # False: PV-SQL rules and probe timeouts are soft signals; True: strict ablation gate.
         self.hard_gate = bool(hard_gate)
+        self.validator_mode = validator_mode
         self.training_data_paths = training_data_paths or []
         self._schema_cache = {}
         self._dense_model = None
@@ -77,8 +83,9 @@ class EvaluationHarness:
         self.grammar_engine = get_grammar_engine(grammar_engine_type)
         self.pv_validator = PVSQLValidator()
         self.db_probe = DBProbeEngine(max_session_queries=5, row_limit=5)
-        self.scorer = LayaScorer(model_path=decision_model_path, threshold=decision_threshold,
-            early_exit_threshold=early_exit_threshold, device=scorer_device, dry_run=dry_run)
+        self.scorer = (None if validator_mode in {'v0', 'v1'} and not decision_model_path
+            else LayaScorer(model_path=decision_model_path, threshold=decision_threshold,
+                early_exit_threshold=early_exit_threshold, device=scorer_device, dry_run=dry_run))
         self.security_filter = SecurityFilter()
 
     def _ground(self, question, db_id, db_file, evidence=''):
@@ -102,16 +109,42 @@ class EvaluationHarness:
         """Public inference contract deliberately cannot accept a gold SQL argument."""
         db_file = resolve_db(self.db_dir, db_id)
         sub_schema = self._ground(question, db_id, db_file, evidence)
+        eff_candidates = 1 if self.validator_mode == 'v0' else self.num_candidates
+        eff_temperature = 0.0 if self.validator_mode == 'v0' else self.temperature
         generation_input = GenerationInput(question=question, evidence=evidence,
-            sub_schema=sub_schema, num_trajectories=self.num_candidates,
-            temperature=self.temperature)
+            sub_schema=sub_schema, num_trajectories=eff_candidates,
+            temperature=eff_temperature)
         overlength = False
         try:
             candidates = self.candidate_generator.generate(generation_input,
-                num_candidates=self.num_candidates, temperature=self.temperature)
+                num_candidates=eff_candidates, temperature=eff_temperature)
         except PromptTooLongError:
             # Counted wrong and reported; one long schema must not abort the benchmark.
             candidates, overlength = [], True
+        if self.validator_mode == 'v0':
+            res = select_v0(candidates)
+            return {'predicted_sql': res['selected_sql'], 'confidence': 1.0 if res['selected_sql'] else 0.0,
+                    'abstained': False, 'abstention_reason': 'Prompt exceeds max_prompt_length' if overlength else None,
+                    'overlength': overlength, 'early_exited': False,
+                    'candidates': [{'candidate_id': c.candidate_id, 'sql': c.sql} for c in candidates],
+                    'grounded_tables': sub_schema.selected_tables, 'bridge_tables': sub_schema.bridge_tables_added}
+        if self.validator_mode == 'v1':
+            res = majority_vote_v1(candidates, db_file, timeout_s=30.0)
+            return {'predicted_sql': res['selected_sql'],
+                    'confidence': (res['winning_votes'] / max(1, len(candidates))) if candidates else 0.0,
+                    'abstained': False, 'abstention_reason': 'Prompt exceeds max_prompt_length' if overlength else None,
+                    'overlength': overlength, 'early_exited': False, 'candidates': res['candidate_logs'],
+                    'grounded_tables': sub_schema.selected_tables, 'bridge_tables': sub_schema.bridge_tables_added}
+        if self.validator_mode == 'v2':
+            scores = self.scorer.score_candidates_parallel(question, sub_schema.ddl_statements, [c.sql for c in candidates]) if candidates else []
+            res = select_v2(candidates, scores, tau=self.scorer.threshold)
+            return {'predicted_sql': res['selected_sql'], 'confidence': res['confidence'],
+                    'abstained': res['abstained'],
+                    'abstention_reason': None if not res['abstained'] else (
+                        'Prompt exceeds max_prompt_length' if overlength else 'Best System-1 score below tau'),
+                    'overlength': overlength, 'early_exited': False,
+                    'candidates': [{'candidate_id': c.candidate_id, 'sql': c.sql, 'system1_score': s} for c, s in zip(candidates, scores)],
+                    'grounded_tables': sub_schema.selected_tables, 'bridge_tables': sub_schema.bridge_tables_added}
         self.db_probe.reset_counter()
         best, best_score, early_exited = None, 0.0, False
         validation_logs = []
@@ -200,11 +233,12 @@ class EvaluationHarness:
             'checkpoint': self.model_path, 'decision_checkpoint': self.decision_model_path,
             'grounding_checkpoint': self.grounding_model_path,
             'grounding_mode': 'trained_dense' if self._dense_model is not None else 'lexical_ablation',
-            'constraint_mode': self.constraint_mode, 'hard_gate': self.hard_gate,
+            'constraint_mode': self.constraint_mode, 'hard_gate': self.hard_gate, 'validator_mode': self.validator_mode,
             'grammar_enforced_during_generation': not self.dry_run and self.constraint_mode == 'xgrammar',
             'grammar_scope': 'SQLite SELECT subset; AST and execution checks still required',
-            'prompt_format': self.prompt_format, 'temperature': self.temperature,
-            'num_candidates': 1 if self.temperature == 0 else self.num_candidates,
+            'prompt_format': self.prompt_format,
+            'temperature': 0.0 if self.validator_mode == 'v0' else self.temperature,
+            'num_candidates': 1 if (self.validator_mode == 'v0' or self.temperature == 0) else self.num_candidates,
             'overlength_prompts': sum(log['overlength'] for log in logs),
             'seed': self.seed, 'training_overlap_checked': bool(self.training_data_paths),
             'total_queries': len(records), 'execution_accuracy': ex, 'valid_sql_rate': vsr,
@@ -256,6 +290,7 @@ def main():
     parser.add_argument('--dry_run', action='store_true')
     parser.add_argument('--constraint_mode', choices=['xgrammar', 'posthoc'], default='posthoc')
     parser.add_argument('--hard_gate', action='store_true')
+    parser.add_argument('--validator_mode', choices=['full', 'v0', 'v1', 'v2'], default='full')
     args = parser.parse_args()
     options = vars(args)
     dataset, limit, output = options.pop('dataset'), options.pop('limit'), options.pop('output_dir')

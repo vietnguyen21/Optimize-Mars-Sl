@@ -159,5 +159,27 @@ class TestSynthetic(unittest.TestCase):
             m.read_rows(path)
 
 
+    def test_limit_recorded_in_output(self):
+        # QA-T28-02: when --limit is used, record limit in the output JSON; omit when unused.
+        import sys
+        from unittest import mock
+
+        full_res = m.measure_rule_frr(MINI, MINI_DB)
+        self.assertNotIn("limit", full_res)
+
+        lim_res = m.measure_rule_frr(MINI, MINI_DB, limit=5)
+        self.assertEqual(lim_res["limit"], 5)
+        self.assertEqual(lim_res["n"], 5)
+
+        out_path = os.path.join(self.dir, "ast_frr_lim.json")
+        argv = ["measure_rule_frr.py", MINI, MINI_DB, out_path, "--split", "mini", "--limit", "5"]
+        with mock.patch.object(sys, "argv", argv):
+            m.main()
+        with open(out_path, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["limit"], 5)
+        self.assertEqual(saved["n"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()
