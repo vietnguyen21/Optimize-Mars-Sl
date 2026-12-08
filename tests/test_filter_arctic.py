@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -159,6 +160,39 @@ class FilterArcticTest(unittest.TestCase):
             self.assertIn(key, summary, "QA-T18-02: no field is added by the notebook")
         self.assertEqual(summary["sqlite"], sqlite3.sqlite_version)
         self.assertEqual(summary["train_sha256"], fa.sha256_file(str(self.train)))
+        for key in ("dirty", "script_sha256"):
+            self.assertIn(key, summary, "QA-T41-05")
+
+    def test_environment_commit_and_dirty(self):
+        """QA-T41-05: commit and dirty are written in and outside git; outside git dirty is True."""
+        def git(repo, *args):
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                           check=True, capture_output=True)
+
+        outside = fa.environment(self.tmp.name)  # a plain folder, no .git
+        self.assertIsNone(outside["commit"])
+        self.assertIs(outside["dirty"], True)
+        self.assertEqual(outside["script_sha256"], fa.sha256_file(fa.__file__))
+
+        repo = Path(self.tmp.name) / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        (repo / "a.txt").write_text("a\n")
+        self.assertIs(fa.environment(str(repo))["dirty"], True, "no commit yet")
+        git(repo, "add", "a.txt")
+        git(repo, "commit", "-q", "-m", "a")
+        clean = fa.environment(str(repo))
+        self.assertRegex(clean["commit"], r"^[0-9a-f]{40}$")
+        self.assertIs(clean["dirty"], False)
+        (repo / "b.txt").write_text("b\n")  # untracked file counts, as run_stage.code_provenance
+        self.assertIs(fa.environment(str(repo))["dirty"], True)
+        (repo / "b.txt").unlink()
+        (repo / "a.txt").write_text("changed\n")
+        self.assertIs(fa.environment(str(repo))["dirty"], True)
+
+        with mock.patch.object(fa.subprocess, "run", side_effect=OSError("no git")):
+            no_git = fa.environment(str(repo))
+        self.assertEqual((no_git["commit"], no_git["dirty"]), (None, True))
 
     def test_by_db_lists_every_database(self):
         rows = ROWS + [dict(ROWS[3], db_id=f"db{k}") for k in range(7)]  # 7 more databases with one error each
@@ -195,6 +229,28 @@ class FilterArcticTest(unittest.TestCase):
         self.assertTrue((big / "sft_train_filtered.jsonl").exists())
         self.assertTrue((out / "arctic_filter_errors.jsonl").exists())
         self.assertEqual(saved["filtered"]["sft_train"]["sha256"], fa.sha256_file(str(big / "sft_train_filtered.jsonl")))
+
+    def test_run_all_does_not_overwrite(self):
+        """QA 05/12: run_all stopped nobody from overwriting a finished run. Any existing output stops it
+        before the gold queries run, and the old file is left as it was."""
+        data = Path(self.tmp.name)
+        for stem, key in (("sft_train", "answer"), ("grpo_train", "SQL")):
+            write_jsonl(data / f"{stem}.jsonl", [{"db_id": r["db_id"], "question": r["question"], key: r["SQL"]} for r in ROWS])
+        out, big = data / "runs" / "filter", data / "big"
+        fa.run_all(str(data), str(self.db_dir), str(out), str(big), timeout_s=0.05)
+        for old in (out / "arctic_summary.json", big / "grpo_train_filtered.jsonl", out / "arctic_filter_errors.jsonl"):
+            out2, big2 = data / "runs2" / "filter", data / "big2"
+            target = Path(str(old).replace(str(out), str(out2)).replace(str(big), str(big2)))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("old\n", encoding="utf-8")
+            with mock.patch.object(fa, "check_gold", side_effect=AssertionError("gold ran")):
+                with self.assertRaises(FileExistsError, msg=old.name):
+                    fa.run_all(str(data), str(self.db_dir), str(out2), str(big2), timeout_s=0.05)
+            self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
+            target.unlink()
+        with self.assertRaises(FileExistsError):  # the same out_dir a second time
+            fa.run_all(str(data), str(self.db_dir), str(out), str(big), timeout_s=0.05)
+        fa.run_all(str(data), str(self.db_dir), str(out), str(big), timeout_s=0.05, limit=2)  # a try has its own names
 
     def test_missing_database_stops(self):
         write_jsonl(self.train, [dict(ROWS[0], db_id="absent")])

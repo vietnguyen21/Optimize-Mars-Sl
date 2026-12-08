@@ -501,6 +501,8 @@ def main(argv=None) -> dict:
     a = p.parse_args(argv)
     if a.schema_mode == "sprime" and not a.sprime_file:
         raise SystemExit("--sprime-file is required for --schema-mode sprime")
+    if a.schema_mode == "full" and a.sprime_file:
+        raise SystemExit("--sprime-file is only read with --schema-mode sprime; drop it or use sprime")
     if Path(a.checkpoint).is_absolute():
         raise SystemExit("--checkpoint is relative to MyDrive/Text2SQL_Colab/ (CHECKPOINTS column 'checkpoint path')")
 

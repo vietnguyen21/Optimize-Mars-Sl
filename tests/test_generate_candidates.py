@@ -334,6 +334,20 @@ class CpuModeTest(Base):
         gc.check_rows("candidates", read_jsonl_lf(folder / "candidates_cal_b.jsonl"), k=4)
         self.assertTrue(list(folder.glob("launch-cal_b-*.json")))
 
+    def test_sprime_file_needs_sprime_mode(self):
+        """QA 05/12: --sprime-file with --schema-mode full was ignored without a word. Now the command
+        stops before writing anything; sprime without the file stops too."""
+        base = ["--split", "cal_b", "--input", str(self.cal_b), "--checkpoint", "fake", "--k", "4",
+                "--out-dir", str(self.out), "--max-prompt-length", "2048", "--db-dir", DB_DIR, "--cpu-mode"]
+        sprime = self.dir / "s_prime_cal_b.jsonl"
+        sprime.write_bytes(b"")
+        with self.assertRaises(SystemExit) as cm:
+            gc.main(base + ["--schema-mode", "full", "--sprime-file", str(sprime)])
+        self.assertIn("--schema-mode sprime", str(cm.exception))
+        with self.assertRaises(SystemExit):
+            gc.main(base + ["--schema-mode", "sprime"])
+        self.assertFalse(self.out.exists() and any(self.out.iterdir()))
+
     def test_ids_file(self):
         ids = self.dir / "ids.txt"
         ids.write_bytes(b"cal_b:4\ncal_b:1\n")

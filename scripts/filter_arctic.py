@@ -83,16 +83,24 @@ def sha256_file(path: str) -> str:
 
 
 def environment(repo: Optional[str] = None) -> Dict:
-    """commit, python and sqlite of this run, written by the script itself (QA-T18-02).
+    """commit, dirty, python and sqlite of this run, written by the script itself (QA-T18-02, QA-T41-05).
 
-    commit is HEAD of the repo holding this file (the BASE checkout on Colab); None outside git."""
+    commit is HEAD of the repo holding this file (the BASE checkout on Colab). dirty is True when
+    `git status` shows any change (untracked files too, as run_stage.code_provenance). Outside git
+    commit is None and dirty is True: nothing proves the code is a known commit, so the numbers
+    are check numbers only (QUC s2.4). script_sha256 (this file) is always written."""
     repo = repo or str(Path(__file__).resolve().parents[1])
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=True).stdout
+
     try:
-        commit = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True,
-                                text=True, check=True).stdout.strip() or None
+        commit = git("rev-parse", "--verify", "HEAD").strip()  # fails before the first commit
+        dirty = bool(git("status", "--porcelain", "--untracked-files=all").strip())
     except (OSError, subprocess.CalledProcessError):
-        commit = None
-    return {"commit": commit, "python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
+        commit, dirty = None, True
+    return {"commit": commit, "dirty": dirty, "script_sha256": sha256_file(__file__),
+            "python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
 
 
 def by_db(dropped: List[Dict]) -> Dict[str, Dict[str, int]]:
@@ -264,10 +272,18 @@ def run_all(data_dir, db_dir, out_dir, big_dir=None, timeout_s=5.0, limit=None, 
 
     train_filtered.jsonl goes to out_dir; sft/grpo (about 40 MB each) to big_dir (default out_dir).
     With limit (a quick try) only the filter and a *_limit<N> summary are written.
+    Never overwrites: if any output file already exists it stops before running anything
+    (FileExistsError); use a new out_dir or delete the old files by hand.
     Returns the summary written to arctic_summary.json."""
     out_dir, big_dir = Path(out_dir), Path(big_dir or out_dir)
     tag = "" if limit is None else f"_limit{limit}"
     filter_path = out_dir / f"arctic_filter{tag}.jsonl"
+    outputs = [filter_path, Path(errors_path(str(filter_path))), out_dir / f"arctic_summary{tag}.json"]
+    if limit is None:
+        outputs += [(out_dir if stem == "train" else big_dir) / f"{stem}_filtered.jsonl" for stem in TRAIN_FILES]
+    existing = [str(p) for p in outputs if p.exists()]
+    if existing:
+        raise FileExistsError(f"run_all does not overwrite; already there: {existing}")
     summary = filter_arctic(os.path.join(data_dir, "train.jsonl"), db_dir, str(filter_path), timeout_s, limit, seed)
     if limit is None:
         big_dir.mkdir(parents=True, exist_ok=True)
@@ -280,8 +296,8 @@ def run_all(data_dir, db_dir, out_dir, big_dir=None, timeout_s=5.0, limit=None, 
         if {v["n"] for v in filtered.values()} != {summary["n_kept"]}:
             raise ValueError(f"filtered files differ from n_kept {summary['n_kept']}: {filtered}")
         summary["filtered"] = filtered
-    out = out_dir / f"arctic_summary{tag}.json"
-    out.write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n", encoding="utf-8", newline="\n")
+    with open(out_dir / f"arctic_summary{tag}.json", "x", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(summary, ensure_ascii=False, indent=1) + "\n")
     return summary
 
 
@@ -302,6 +318,8 @@ def main():
     if a.data:
         s = run_all(a.data, a.db_dir, a.out_dir, a.big_dir, a.timeout_s, a.limit, a.seed)
         print(json.dumps({k: v for k, v in s.items() if k != "by_db"}))
+        if s["dirty"] or s["limit"]:
+            print("NOTE: no commit, a dirty tree or --limit: check numbers only, not results (QUC s2.4).")
     elif a.apply:
         print(json.dumps({"kept": write_filtered(a.apply, a.filter, a.out)}))
     else:
