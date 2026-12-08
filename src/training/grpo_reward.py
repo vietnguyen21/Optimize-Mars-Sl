@@ -23,7 +23,10 @@ def _run_sql(sql, db_path, timeout):
     return execute_sqlite_query(sql, str(db_path), timeout=timeout)
 
 
-@lru_cache(maxsize=None)
+GOLD_CACHE_MAXSIZE = 128
+
+
+@lru_cache(maxsize=GOLD_CACHE_MAXSIZE)
 def _cached_gold(gold_sql, db_path, file_signature, timeout):
     ok, rows, error = _run_sql(gold_sql, db_path, timeout)
     if not ok:
@@ -40,8 +43,8 @@ def load_gold_rows(gold_sql, db_path, timeout=30.0):
     """Execute a gold query once per cache key; errors raise GoldExecutionError.
 
     Cache identity includes DB path, size, mtime_ns, SQL and deadline. Cached rows
-    are immutable. The cache lasts for this process/dataset until explicitly
-    cleared. A new runtime executes gold again; no stale rows cross sessions.
+    are immutable. This process keeps at most GOLD_CACHE_MAXSIZE LRU entries.
+    Evicted queries run again when needed. A new runtime starts an empty cache.
     """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Gold timeout must be positive and finite")
@@ -151,3 +154,192 @@ class GoldExecutionMonitor:
             if not monitor._failed <= monitor._attempted:
                 raise ValueError("Invalid restored gold-error counts")
         return monitor
+
+
+def _gold_db_signature(db_path):
+    stat = Path(db_path).stat()
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _pack_sql_value(value):
+    import base64
+    if isinstance(value, bytes):
+        return {"blob": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"float": value.hex()}
+    return value
+
+
+def _unpack_sql_value(value):
+    import base64
+    if isinstance(value, dict):
+        if set(value) == {"blob"}:
+            return base64.b64decode(value["blob"], validate=True)
+        if set(value) == {"float"}:
+            return float.fromhex(value["float"])
+        raise ValueError("Unknown cached SQLite value")
+    return value
+
+
+def build_s4_gold_cache(source, db_dir, destination):
+    """Precompute the gold phase of S4.3; publish only a complete U17-approved cache."""
+    import json
+    import tempfile
+    from src.training.runtime import resolve_db
+    from src.training.s4_data import load_verified_s2
+    from src.training.s4_pipeline import sha256
+
+    destination = Path(destination)
+    if destination.exists():
+        existing = open_s4_gold_cache(source, destination)
+        existing.validate_db_versions(db_dir)
+        return existing.manifest
+
+    rows, data_sha256 = load_verified_s2(source)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    monitor = GoldExecutionMonitor()
+    with tempfile.TemporaryDirectory(prefix=".gold-cache-", dir=destination.parent) as tmp:
+        staged = Path(tmp)
+        rows_path = staged / "gold_rows.jsonl"
+        excluded_path = staged / "excluded_ids.txt"
+        errors_path = staged / "gold_errors.jsonl"
+        failure = None
+        with rows_path.open("w", encoding="utf-8") as gold, excluded_path.open("w", encoding="utf-8") as exclusions, \
+                errors_path.open("w", encoding="utf-8") as errors:
+            db_paths = {db: resolve_db(db_dir, db) for db in {row["db_id"] for row in rows}}
+            for row in rows:
+                question_id, db_id = row["question_id"], row["db_id"]
+                db_path = db_paths[db_id]
+                db_size, db_mtime_ns = _gold_db_signature(db_path)
+                try:
+                    sql = row.get("SQL") or row.get("sql") or row.get("answer")
+                    result = load_gold_rows(sql, db_path, timeout=30.0)
+                except GoldExecutionError as exc:
+                    monitor.observe(question_id, failed=True)
+                    event = dict(event="skip_gold_error", question_id=question_id, db_id=db_id,
+                                 data_path=str(source), error=str(exc), gold_timeout_s=30)
+                    print(json.dumps(event, ensure_ascii=False), flush=True)
+                    errors.write(json.dumps(event, ensure_ascii=False) + "\n")
+                    exclusions.write(question_id + "\n")
+                else:
+                    if _gold_db_signature(db_path) != (db_size, db_mtime_ns):
+                        raise ValueError(f"Database changed during gold execution: {db_path}")
+                    monitor.observe(question_id, failed=False)
+                    entry = dict(question_id=question_id, db_id=db_id, db_size=db_size,
+                                 db_mtime_ns=db_mtime_ns,
+                                 rows=[[_pack_sql_value(v) for v in result_row] for result_row in result])
+                    gold.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
+                try:
+                    monitor.check()
+                except GoldErrorRateExceeded as exc:
+                    failure = exc
+                    break
+                if monitor.attempted % 100 == 0:
+                    print(f"Gold S4.3 {monitor.attempted}/{len(rows)} | failures={monitor.failed}", flush=True)
+        if sha256(source) != data_sha256:
+            raise ValueError("S2 source changed while computing gold")
+        manifest = dict(schema=1, status="rejected" if failure else "complete",
+                        source_path=str(source), source_sha256=data_sha256, gold_timeout_s=30,
+                        attempted=monitor.attempted, excluded=monitor.failed,
+                        gold_error_fraction=monitor.fraction,
+                        gold_rows_sha256=sha256(rows_path),
+                        excluded_ids_sha256=sha256(excluded_path),
+                        gold_errors_sha256=sha256(errors_path))
+        (staged / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        if failure:
+            import uuid
+            rejected = destination.with_name(destination.name + "-rejected-" + uuid.uuid4().hex[:8])
+            # The rejected run retains diagnostics and exclusion IDs only.
+            rows_path.unlink()
+            staged.rename(rejected)
+            raise GoldErrorRateExceeded(f"{failure}; báo Leader, diagnostics: {rejected}") from failure
+        prepared = open_s4_gold_cache(source, staged)
+        prepared.validate_db_versions(db_dir)
+        staged.rename(destination)
+        return manifest
+
+
+class _S4GoldCache:
+    """Keep cached answer rows inside the reward implementation."""
+
+    def __init__(self, manifest, fingerprint, approved, entries, excluded):
+        self.manifest = manifest
+        self.fingerprint = fingerprint
+        self._approved = approved
+        self._entries = entries
+        self.excluded = frozenset(excluded)
+
+    def validate_db_versions(self, db_dir):
+        from src.training.runtime import resolve_db
+        signatures = {entry["db_id"]: (entry["db_size"], entry["db_mtime_ns"])
+                      for entry in self._entries.values()}
+        for db_id, signature in signatures.items():
+            if _gold_db_signature(resolve_db(db_dir, db_id)) != signature:
+                raise ValueError(f"S4 gold cache DB size/mtime mismatch: {db_id}")
+
+    def select_training_rows(self, rows):
+        selected = []
+        seen = set()
+        for row in rows:
+            question_id = row.get("question_id")
+            if question_id in seen or self._approved.get(question_id) != row:
+                raise ValueError(f"GRPO input must contain unchanged, unique rows from approved S2: {question_id!r}")
+            seen.add(question_id)
+            if question_id not in self.excluded:
+                selected.append(row)
+        if not selected:
+            raise ValueError("No usable GRPO rows after gold exclusions")
+        return selected
+
+    def score(self, response, question_id, db_path):
+        entry = self._entries.get(question_id)
+        if entry is None:
+            raise GoldExecutionError(f"No usable S2 gold for {question_id}")
+        if _gold_db_signature(db_path) != (entry["db_size"], entry["db_mtime_ns"]):
+            raise GoldExecutionError(f"Cached gold DB size/mtime mismatch: {question_id}")
+        return compute_arctic_reward(response, entry["rows"], db_path, timeout=5.0)
+
+
+def open_s4_gold_cache(source, cache_dir):
+    """Read two hash-bound, disjoint partitions of the approved S2 question IDs."""
+    import json
+    from src.training.s4_data import load_verified_s2, read_jsonl
+    from src.training.s4_pipeline import sha256
+
+    records, digest = load_verified_s2(source)
+    approved = {row["question_id"]: row for row in records}
+    folder = Path(cache_dir)
+    manifest_path = folder / "manifest.json"
+    manifest_sha = sha256(manifest_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if (manifest.get("schema"), manifest.get("status"), manifest.get("source_sha256"),
+            manifest.get("gold_timeout_s"), manifest.get("attempted")) != (1, "complete", digest, 30, len(approved)):
+        raise ValueError(f"Incomplete or mismatched S4 gold cache: {folder}")
+    rows_path, excluded_path, errors_path = (folder / name for name in
+        ("gold_rows.jsonl", "excluded_ids.txt", "gold_errors.jsonl"))
+    for path in (rows_path, excluded_path, errors_path):
+        if sha256(path) != manifest.get(path.stem + "_sha256"):
+            raise ValueError(f"S4 gold cache digest mismatch: {path}")
+    excluded = excluded_path.read_text(encoding="utf-8").splitlines()
+    if (len(set(excluded)) != len(excluded) or len(excluded) != manifest.get("excluded")
+            or (len(approved) >= 100 and len(excluded) / len(approved) > 0.01)):
+        raise ValueError("Invalid or over-threshold gold exclusions")
+    if [row["question_id"] for row in read_jsonl(errors_path)] != excluded:
+        raise ValueError("Gold error log and exclusions differ")
+    entries = {}
+    db_signatures = {}
+    for entry in read_jsonl(rows_path):
+        question_id = entry.get("question_id")
+        if question_id not in approved or question_id in entries or entry["db_id"] != approved[question_id]["db_id"]:
+            raise ValueError(f"Invalid or non-S2 question_id in gold cache: {question_id!r}")
+        signature = (entry["db_size"], entry["db_mtime_ns"])
+        if db_signatures.setdefault(entry["db_id"], signature) != signature:
+            raise ValueError(f"Inconsistent database signature in cache: {entry['db_id']}")
+        entry["rows"] = tuple(tuple(_unpack_sql_value(v) for v in row) for row in entry["rows"])
+        entries[question_id] = entry
+    if entries.keys() & set(excluded) or entries.keys() | set(excluded) != approved.keys():
+        raise ValueError("Gold cache and exclusions must partition the approved S2 IDs")
+    if (sha256(manifest_path) != manifest_sha or any(
+            sha256(path) != manifest[path.stem + "_sha256"] for path in (rows_path, excluded_path, errors_path))):
+        raise ValueError("Gold cache files changed during read")
+    return _S4GoldCache(manifest, manifest_sha, approved, entries, excluded)

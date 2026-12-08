@@ -55,24 +55,31 @@ if torch is not None:
                 for p in module.parameters():
                     p.requires_grad_(key == "default" and name == "default")
 
-        def load_adapter(self, source, adapter_name="reference", is_trainable=False):
+        def load_adapter(self, source, adapter_name="reference", is_trainable=False, torch_device=None):
             self.adapters[adapter_name].load_state_dict(self.adapters["default"].state_dict())
 
         def forward(self, input_ids, labels=None, **kwargs):
             from types import SimpleNamespace
             hidden = self.embedding(input_ids).cumsum(1)
-            hidden = hidden / torch.arange(1, input_ids.shape[1] + 1)[None, :, None]
+            hidden = hidden / torch.arange(1, input_ids.shape[1] + 1, device=input_ids.device)[None, :, None]
             logits = self.adapters[self.active](hidden)
             loss = None if labels is None else F.cross_entropy(
                 logits[:, :-1].reshape(-1, 64), labels[:, 1:].reshape(-1), ignore_index=-100)
             return SimpleNamespace(logits=logits, loss=loss, hidden_states=[hidden])
 
-        def generate(self, input_ids, max_new_tokens=3, temperature=1.0, **kwargs):
-            ids = input_ids
+        def generate(self, input_ids, max_new_tokens=3, temperature=1.0,
+                     num_return_sequences=1, stopping_criteria=None, pad_token_id=0, **kwargs):
+            ids = input_ids.repeat_interleave(num_return_sequences, dim=0)
+            unfinished = torch.ones(ids.size(0), dtype=torch.bool, device=ids.device)
             for _ in range(max_new_tokens):
                 logits = self(ids).logits[:, -1] / temperature
                 token = torch.multinomial(torch.softmax(logits, -1), 1)
+                token = token.masked_fill(~unfinished[:, None], pad_token_id)
                 ids = torch.cat([ids, token], 1)
+                if stopping_criteria is not None:
+                    unfinished &= ~stopping_criteria(ids, None)
+                if not unfinished.any():
+                    break
             return ids
 
 

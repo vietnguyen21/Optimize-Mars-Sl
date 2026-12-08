@@ -210,7 +210,8 @@ class TestTrainingContract(unittest.TestCase):
         (sft / "prompt_format.txt").write_text("v2\n")
         data = self.root / "grpo.json"
         data.write_text(json.dumps([RECORD]))
-        sqlite3.connect(self.root / "tiny.sqlite").close()
+        with sqlite3.connect(self.root / "tiny.sqlite") as db:
+            db.execute("CREATE TABLE IF NOT EXISTS t(x)")
         tokenizer = RecordingTokenizer()
         torch.manual_seed(9)
         with patch("src.training.runtime.load_causal_model", side_effect=lambda *a, **k: (policy, tokenizer)), \
@@ -268,7 +269,7 @@ class TestTrainingContract(unittest.TestCase):
         scores = iter(range(100))
 
         def reward(*args):
-            return dict(r_format=0., r_exec=0., r_mem=0., r_atomic=0., total_reward=float(next(scores)))
+            return dict(r_format=0., r_exec=0., r_atomic=0., total_reward=float(next(scores)))
 
         checkpoint = self.grpo(reward, epochs=9, max_steps=1)[1]["checkpoint_path"]
         state = torch.load(Path(checkpoint, "training_state.pt"), weights_only=False)

@@ -283,7 +283,7 @@ def load_checkpoint(path, model, optimizer=None, *, scaler=None, scheduler=None,
         model.load_state_dict(state['model'])
     elif (p / 'adapter_config.json').exists():
         from peft.utils.save_and_load import load_peft_weights, set_peft_model_state_dict
-        set_peft_model_state_dict(model, load_peft_weights(str(p)))
+        set_peft_model_state_dict(model, load_peft_weights(str(p), device=str(active_device)))
     else:
         # HF/sentence-transformer weights saved via their native interface.
         restored = type(model).from_pretrained(str(p)) if hasattr(type(model), 'from_pretrained') else type(model)(str(p), device='cpu')
@@ -338,7 +338,7 @@ def load_causal_model(model_name_or_path, adapter_path=None, training=False, dev
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True,
                                                 gradient_checkpointing_kwargs={'use_reentrant': False})
     if adapter_path:
-        model = PeftModel.from_pretrained(model, adapter_path, is_trainable=training)
+        model = PeftModel.from_pretrained(model, adapter_path, is_trainable=training, torch_device=str(device))
     elif training:
         model = get_peft_model(model, LoraConfig(r=rank, lora_alpha=rank * 2, lora_dropout=0.0,
             target_modules=['q_proj','k_proj','v_proj','o_proj','gate_proj','up_proj','down_proj'],

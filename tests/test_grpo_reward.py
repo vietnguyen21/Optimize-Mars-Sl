@@ -74,15 +74,14 @@ class TestArcticExecutionReward(unittest.TestCase):
     def test_gold_is_cached_once_across_a_group(self):
         import src.training.train_grpo_generator as trainer
         clear_gold_cache()
+        candidate = GOLD.rstrip(";") + " /* sampled candidate */"
         with patch.object(trainer, "execute_sqlite_query", wraps=trainer.execute_sqlite_query) as execute:
             for _ in range(4):
-                compute_dense_rewards(response(GOLD), GOLD, "unused evidence", str(DB))
-        gold_calls = [call for call in execute.call_args_list
-                      if call.kwargs.get("timeout") == 30.0]
-        candidate_calls = [call for call in execute.call_args_list
-                           if call.kwargs.get("timeout") == 5.0]
-        self.assertEqual(len(gold_calls), 1)
-        self.assertEqual(len(candidate_calls), 4)
+                compute_dense_rewards(response(candidate), GOLD, "unused evidence", str(DB))
+        gold_calls = [call for call in execute.call_args_list if call.args[0] == GOLD]
+        candidate_calls = [call for call in execute.call_args_list if call.args[0] == candidate]
+        self.assertEqual([call.kwargs["timeout"] for call in gold_calls], [30.0])
+        self.assertEqual([call.kwargs["timeout"] for call in candidate_calls], [5.0] * 4)
 
     def test_invalid_gold_raises_and_failure_is_cached(self):
         import src.training.train_grpo_generator as trainer
