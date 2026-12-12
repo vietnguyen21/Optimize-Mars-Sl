@@ -326,12 +326,30 @@ def run_decision_model_training(
                            target_ece=target_ece, **kwargs)
 
 
+def _decision_margins(logits: Any) -> Any:
+    """Extract scalar decision margin matching LayaScorer (2-class diff or 1-class logit)."""
+    logits = logits.float()
+    if logits.ndim == 2 and logits.shape[-1] == 2:
+        return logits[:, 1] - logits[:, 0]
+    if logits.ndim == 2 and logits.shape[-1] == 1:
+        return logits[:, 0]
+    return logits.view(-1)
+
+
 def parse_args():
+    from src.validation.laya_loader import DEFAULT_LAYA_MODEL_ID
     parser = argparse.ArgumentParser(description="Laya-421M RLCD Decision Model Trainer")
-    parser.add_argument("--model_name_or_path", type=str, default="answerdotai/ModernBERT-large")
+    parser.add_argument("--model_name_or_path", type=str, default=DEFAULT_LAYA_MODEL_ID)
+    parser.add_argument("--calibration_path", default=None)
+    parser.add_argument("--test_path", default=None)
     parser.add_argument("--lr_backbone", type=float, default=1e-5)
     parser.add_argument("--lr_head", type=float, default=1e-4)
     parser.add_argument("--alpha_cal", type=float, default=0.5)
+    parser.add_argument("--target_ece", type=float, default=0.081)
+    parser.add_argument("--max_length", type=int, default=512)
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=8)
+    parser.add_argument("--save_steps", type=int, default=25)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dry_run", action="store_true")
     parser.add_argument("--data_path")
     parser.add_argument("--output_dir", default="outputs/system1")
@@ -443,7 +461,7 @@ from src.training.checkpoint_sync import persistent_training
 
 
 @persistent_training('system1')
-def _train_decision(data_path, output_dir, export_dir=None, model_name_or_path='answerdotai/ModernBERT-large',
+def _train_decision(data_path, output_dir, export_dir=None, model_name_or_path='convaiinnovations/laya',
                     calibration_path=None, test_path=None, max_steps=None, epochs=3, lr_backbone=1e-5,
                     lr_head=1e-4, alpha_cal=0.5, target_ece=0.081, max_length=512,
                     gradient_accumulation_steps=8, save_steps=50, device='cuda:0', seed=42,
@@ -452,7 +470,7 @@ def _train_decision(data_path, output_dir, export_dir=None, model_name_or_path='
         raise ValueError('Real decision training requires labeled data_path and output_dir')
     if not TORCH_AVAILABLE:
         raise ImportError('Real System-1 training requires torch and transformers; no dry-run fallback')
-    from transformers import AutoTokenizer, AutoModelForSequenceClassification
+    from src.validation.laya_loader import DEFAULT_LAYA_MODEL_ID, DEFAULT_LAYA_REVISION, load_laya_sequence_classifier
     destination=export_dir or os.path.join(output_dir,'final')
     if os.path.exists(destination):
         raise FileExistsError('System-1 final artifact exists; choose a fresh export/output directory to preserve weights')
@@ -471,6 +489,15 @@ def _train_decision(data_path, output_dir, export_dir=None, model_name_or_path='
             raise ValueError('Question leakage between decision training/calibration/test splits')
     else:
         train,cal,test = split_candidate_groups(records,seed)
+    for idx, row in enumerate(train):
+        if calibration_path is not None or 'split' in row:
+            assert row.get('split') == 'train', (
+                f"Training row {idx} must belong to split 'train', got {row.get('split')!r}"
+            )
+        if calibration_path is not None or 'question_id' in row:
+            assert str(row.get('question_id', '')).startswith('train:'), (
+                f"Training row {idx} must have question_id 'train:<line>', got {row.get('question_id')!r}"
+            )
     for split in (train,cal,test):
         for row in split:
             if row.get('label') not in (0,1) or not row.get('sql') or not row.get('schema'):
@@ -488,20 +515,37 @@ def _train_decision(data_path, output_dir, export_dir=None, model_name_or_path='
         raise RuntimeError('CUDA requested but unavailable')
     from src.training.model_identity import model_identity, read_identity, verify_identity
     expected_identity = read_identity(resume_from_checkpoint) if resume_from_checkpoint else None
-    identity, hf_options = model_identity(model_name_or_path, expected=expected_identity)
+    injected_rev = False
+    if model_name_or_path == DEFAULT_LAYA_MODEL_ID and 'MODEL_REVISION' not in os.environ and expected_identity is None:
+        os.environ['MODEL_REVISION'] = DEFAULT_LAYA_REVISION
+        injected_rev = True
+    try:
+        identity, hf_options = model_identity(model_name_or_path, expected=expected_identity)
+    finally:
+        if injected_rev:
+            os.environ.pop('MODEL_REVISION', None)
     verify_identity(expected_identity, identity)
-    tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, **hf_options)
+    # Load Laya via U29 2-class encoder fallback (or direct AutoModelForSequenceClassification when supported).
+    model, tokenizer, laya_report = load_laya_sequence_classifier(
+        model_id=model_name_or_path,
+        revision=identity.get('revision'),
+        device='cpu',
+        local_files_only=bool(hf_options.get('local_files_only', False)),
+    )
     for row in train+cal+test:
         validate_decision_budget(tokenizer,row['question'],row['sql'],max_length)
-    # Eager attention works on T4 without FlashAttention 2 or BF16.
-    model = AutoModelForSequenceClassification.from_pretrained(model_name_or_path,num_labels=1,
-            attn_implementation='eager', reference_compile=False, torch_dtype=torch.float32, **hf_options).to(device)
+    # Eager attention + FP32 master weights work on T4 without FlashAttention 2 or BF16.
+    model = model.to(device=device, dtype=torch.float32)
     model._training_base_identity = identity
     model.gradient_checkpointing_enable()
     optimizer = configure_dual_lr_optimizer(model,lr_backbone,lr_head)
     scaler = torch.amp.GradScaler('cuda',enabled=amp)
-    log = ExperimentLogger(output_dir,dict(phase='system1',model=model_name_or_path,seed=seed,
-        max_steps=max_steps,max_length=max_length,gradient_accumulation_steps=gradient_accumulation_steps,
+    log = ExperimentLogger(output_dir,dict(phase='system1',model=model_name_or_path,
+        laya_revision=laya_report.get('revision'),laya_load_mode=laya_report.get('load_mode'),
+        laya_missing_keys=laya_report.get('missing_keys',[]),
+        laya_unexpected_keys=laya_report.get('unexpected_keys',[]),
+        seed=seed,max_steps=max_steps,max_length=max_length,
+        gradient_accumulation_steps=gradient_accumulation_steps,
         train_questions=len({(r['db_id'],r['question']) for r in train}),
         calibration_questions=len({(r['db_id'],r['question']) for r in cal}),
         test_questions=len({(r['db_id'],r['question']) for r in test})))
@@ -534,9 +578,9 @@ def _train_decision(data_path, output_dir, export_dir=None, model_name_or_path='
             row=train[(step*gradient_accumulation_steps+micro)%len(train)]
             labels=torch.tensor([float(row['label'])],device=device)
             with torch.autocast('cuda' if amp else 'cpu',dtype=torch.float16 if amp else torch.bfloat16,enabled=amp):
-                logits=model(**encode(row)).logits.float().view(-1)
-                probs=logits.sigmoid()
-                loss=F.binary_cross_entropy_with_logits(logits,labels)+alpha_cal*((probs-labels)**2).mean()
+                margins=_decision_margins(model(**encode(row)).logits)
+                probs=margins.sigmoid()
+                loss=F.binary_cross_entropy_with_logits(margins,labels)+alpha_cal*((probs-labels)**2).mean()
             if not torch.isfinite(loss):
                 raise FloatingPointError('Nonfinite objective; last complete checkpoint preserved')
             scaler.scale(loss/gradient_accumulation_steps).backward()
@@ -565,16 +609,25 @@ def _train_decision(data_path, output_dir, export_dir=None, model_name_or_path='
         logits=[];labels=[]
         with torch.inference_mode():
             for row in rows:
-                logits.append(float(model(**encode(row)).logits.float().view(-1)[0]))
+                margins=_decision_margins(model(**encode(row)).logits)
+                logits.append(float(margins[0]))
                 labels.append(row['label'])
         return logits,labels
     cal_logits,cal_labels=predict(cal)
+    cal_ece_unscaled=compute_ece(calibrate_probabilities(cal_logits),cal_labels)
     temperature,cal_ece=fit_temperature(cal_logits,cal_labels)
     test_logits,test_labels=predict(test)
     metrics={'mode':'train','trained':True,'step':step,'temperature':temperature,'max_length':max_length,
-             'calibration_ece':cal_ece,'test_ece':compute_ece(calibrate_probabilities(test_logits,temperature),test_labels),
+             'model_name_or_path':model_name_or_path,
+             'laya_revision':laya_report.get('revision'),
+             'laya_load_mode':laya_report.get('load_mode'),
+             'laya_missing_keys':laya_report.get('missing_keys',[]),
+             'laya_unexpected_keys':laya_report.get('unexpected_keys',[]),
+             'calibration_ece_unscaled':cal_ece_unscaled,'calibration_ece':cal_ece,
+             'test_ece':compute_ece(calibrate_probabilities(test_logits,temperature),test_labels),
              'test_ece_unscaled':compute_ece(calibrate_probabilities(test_logits),test_labels),
-             'target_ece':target_ece,'target_met':False,'test_candidates':len(test)}
+             'target_ece':target_ece,'target_met':False,
+             'train_candidates':len(train),'calibration_candidates':len(cal),'test_candidates':len(test)}
     metrics['target_met']=metrics['test_ece']<=target_ece
     model.save_pretrained(destination);tokenizer.save_pretrained(destination)
     with open(os.path.join(destination,'calibration_meta.json'),'w') as f:

@@ -62,19 +62,20 @@ def load_laya_sequence_classifier(
     """
     from huggingface_hub import snapshot_download
     from safetensors.torch import load_file
-    from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
     is_local_dir = os.path.isdir(model_id)
     load_kwargs: Dict[str, Any] = {"local_files_only": local_files_only}
-    if not is_local_dir and revision:
-        load_kwargs["revision"] = revision
+    if not is_local_dir:
+        load_kwargs["num_labels"] = 2
+        if revision:
+            load_kwargs["revision"] = revision
 
     # 1) Direct model load: catch ONLY exact unrecognized model_type='laya'
     direct_model = None
     try:
         direct_model = AutoModelForSequenceClassification.from_pretrained(
             model_id,
-            num_labels=2,
             attn_implementation="eager",
             reference_compile=False,
             **load_kwargs,
@@ -118,6 +119,7 @@ def load_laya_sequence_classifier(
     tok_dir = os.path.join(local_dir, "tokenizer")
     weights_path = os.path.join(local_dir, "model.safetensors")
 
+    from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(enc_dir, local_files_only=True)
     cfg.num_labels = 2
     cfg.id2label = {0: "incorrect", 1: "correct"}
