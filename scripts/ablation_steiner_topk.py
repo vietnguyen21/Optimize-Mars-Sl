@@ -6,7 +6,10 @@ and counting training examples that remain overlength (> max_length) when using 
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 
 REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -21,8 +24,12 @@ from scripts.eval_retrieval import (
 from scripts.export_s_prime import get_or_create_db_cache, load_embedding_model
 from src.evaluation.generator_only import load_sprime, make_sprime_schema_fn
 from src.grounding.steiner_tree import NodeWeightedSteinerTree
+from src.training.runtime import dataset_fingerprint
 from src.training.train_sft_generator import CompletionOnlyDataCollator
 
+
+DEFAULT_TOKENIZER_ID = "Qwen/Qwen2.5-Coder-3B-Instruct"
+DRIVE_PREFIX = "/content/drive/MyDrive/Text2SQL_Colab/"
 
 CSV_FIELDNAMES = [
     "method",
@@ -36,6 +43,44 @@ CSV_FIELDNAMES = [
     "join_connected_rate",
     "mean_s_prime_cols",
 ]
+
+
+def _normalize_checkpoint_label(checkpoint_label: str) -> str:
+    label = str(checkpoint_label)
+    if label.startswith(DRIVE_PREFIX):
+        return label[len(DRIVE_PREFIX) :]
+    return label
+
+
+def _detect_git_commit() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", REPO_ROOT, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+    except Exception:
+        return ""
+
+
+def _ensure_not_exists(path: Path) -> None:
+    if path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing file: {path}")
+
+
+def resolve_tokenizer_revision(tokenizer_id: str, revision: str = "") -> str:
+    """Resolve a branch/tag (e.g. 'main') to an immutable 40-char Hub commit SHA."""
+    rev = (revision or os.environ.get("MODEL_REVISION") or "main").strip()
+    if len(rev) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in rev):
+        return rev.lower()
+    from huggingface_hub import HfApi
+
+    info = HfApi().model_info(tokenizer_id, revision=rev)
+    if not info.sha:
+        raise RuntimeError(f"Unable to resolve immutable Hub revision for {tokenizer_id}@{rev}")
+    return str(info.sha)
 
 
 def _init_accumulator():
@@ -117,17 +162,26 @@ def run_ablation_steiner_topk(
     top_ks=(25,),
     limit=None,
     allow_lexical=False,
+    commit="",
 ) -> list:
     """
     Compare Steiner tree vs. Top-K retrieval alone using the same retriever and the same questions.
-    Writes results to out_csv_path and returns the list of summary rows.
+    Refuses to overwrite existing CSV or sidecar metadata files. Writes LF-terminated CSV and
+    a sidecar .meta.json recording commit, checkpoint, and input sha256.
     """
     top_ks = tuple(int(k) for k in top_ks)
     if not top_ks:
         raise ValueError("top_ks must not be empty")
 
-    embedding_model, _ = load_embedding_model(retriever_checkpoint, allow_lexical)
-    gold_rows = read_lf_jsonl(data_path)
+    out_file = Path(out_csv_path)
+    meta_file = out_file.with_suffix(".meta.json")
+    _ensure_not_exists(out_file)
+    _ensure_not_exists(meta_file)
+
+    embedding_model, checkpoint_label = load_embedding_model(retriever_checkpoint, allow_lexical)
+    data_file = Path(data_path)
+    input_sha256 = dataset_fingerprint(data_file)
+    gold_rows = read_lf_jsonl(data_file)
     if limit is not None:
         gold_rows = gold_rows[:limit]
 
@@ -157,7 +211,7 @@ def run_ablation_steiner_topk(
         )
 
         # Compute TPR@25 once per question using the same retriever
-        top_25_cards, _, _ = retriever.retrieve(
+        top_25_cards, top_25_by_table, _ = retriever.retrieve(
             question=gold_row["question"],
             evidence=gold_row.get("evidence", ""),
             top_k=25,
@@ -166,11 +220,7 @@ def run_ablation_steiner_topk(
 
         for k in top_ks:
             if k == 25:
-                _, selected_cols_by_table, _ = retriever.retrieve(
-                    question=gold_row["question"],
-                    evidence=gold_row.get("evidence", ""),
-                    top_k=25,
-                )
+                selected_cols_by_table = top_25_by_table
             else:
                 _, selected_cols_by_table, _ = retriever.retrieve(
                     question=gold_row["question"],
@@ -233,12 +283,28 @@ def run_ablation_steiner_topk(
         rows.append(_finalize_row("steiner_tree", k, accumulators[("steiner_tree", k)]))
         rows.append(_finalize_row("top_k", k, accumulators[("top_k", k)]))
 
-    out_file = Path(out_csv_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     with out_file.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
+
+    resolved_commit = str(commit).strip() or _detect_git_commit()
+    meta = {
+        "commit": resolved_commit,
+        "retriever_checkpoint": _normalize_checkpoint_label(checkpoint_label),
+        "input_path": _normalize_checkpoint_label(str(data_file)),
+        "input_sha256": input_sha256,
+        "output_csv": out_file.name,
+        "output_csv_sha256": dataset_fingerprint(out_file),
+        "top_ks": list(top_ks),
+        "n": len(gold_rows),
+        "limit": limit,
+        "allow_lexical": bool(allow_lexical),
+    }
+    with meta_file.open("w", encoding="utf-8", newline="\n") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+        f.write("\n")
 
     return rows
 
@@ -290,6 +356,7 @@ def count_s_prime_overlength(
         "n_kept": kept,
         "n_dropped_overlength": dropped,
         "max_length": max_length,
+        "prompt_format": "v2",
         "overlength_rate": round(dropped / total, 6) if total else 0.0,
     }
 
@@ -298,10 +365,11 @@ def main():
     parser = argparse.ArgumentParser(
         description="Run S1.3 Steiner tree vs. Top-K ablation and optional S' overlength count."
     )
-    parser.add_argument("--data_path", required=True)
+    parser.add_argument("--data_path", default=None)
     parser.add_argument("--db_dir", required=True)
-    parser.add_argument("--out_csv_path", required=True)
+    parser.add_argument("--out_csv_path", default=None)
     parser.add_argument("--retriever_checkpoint", default=None)
+    parser.add_argument("--commit", default="")
     parser.add_argument("--top_ks", default="25", help="Comma-separated k values, e.g. 25 or 10,15,25")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--allow_lexical", action="store_true")
@@ -309,27 +377,36 @@ def main():
     parser.add_argument("--s_prime_train_path", default=None)
     parser.add_argument("--out_overlength_json", default=None)
     parser.add_argument("--max_length", type=int, default=2048)
+    parser.add_argument("--tokenizer_id", default=DEFAULT_TOKENIZER_ID)
+    parser.add_argument("--tokenizer_revision", default="")
     args = parser.parse_args()
 
-    top_ks = tuple(int(x.strip()) for x in args.top_ks.split(",") if x.strip())
-    ablation_rows = run_ablation_steiner_topk(
-        data_path=args.data_path,
-        db_dir=args.db_dir,
-        out_csv_path=args.out_csv_path,
-        retriever_checkpoint=args.retriever_checkpoint,
-        top_ks=top_ks,
-        limit=args.limit,
-        allow_lexical=args.allow_lexical,
-    )
-    output = {"ablation": ablation_rows}
+    output = {}
+
+    if args.data_path and args.out_csv_path:
+        top_ks = tuple(int(x.strip()) for x in args.top_ks.split(",") if x.strip())
+        ablation_rows = run_ablation_steiner_topk(
+            data_path=args.data_path,
+            db_dir=args.db_dir,
+            out_csv_path=args.out_csv_path,
+            retriever_checkpoint=args.retriever_checkpoint,
+            top_ks=top_ks,
+            limit=args.limit,
+            allow_lexical=args.allow_lexical,
+            commit=args.commit,
+        )
+        output["ablation"] = ablation_rows
 
     if args.train_data_path and args.s_prime_train_path:
-        import os
+        if args.out_overlength_json:
+            _ensure_not_exists(Path(args.out_overlength_json))
+
         from transformers import AutoTokenizer
 
+        pinned_revision = resolve_tokenizer_revision(args.tokenizer_id, args.tokenizer_revision)
         tokenizer = AutoTokenizer.from_pretrained(
-            "Qwen/Qwen2.5-Coder-3B-Instruct",
-            revision=os.environ.get("MODEL_REVISION") or "main",
+            args.tokenizer_id,
+            revision=pinned_revision,
         )
         overlength_stats = count_s_prime_overlength(
             data_path=args.train_data_path,
@@ -339,14 +416,28 @@ def main():
             max_length=args.max_length,
             limit=args.limit,
         )
+        overlength_stats.update(
+            {
+                "tokenizer_id": args.tokenizer_id,
+                "tokenizer_revision": pinned_revision,
+                "train_data_path": _normalize_checkpoint_label(str(args.train_data_path)),
+                "train_data_sha256": dataset_fingerprint(Path(args.train_data_path)),
+                "s_prime_train_path": _normalize_checkpoint_label(str(args.s_prime_train_path)),
+                "s_prime_train_sha256": dataset_fingerprint(Path(args.s_prime_train_path)),
+                "commit": str(args.commit).strip() or _detect_git_commit(),
+                "command": "python " + " ".join(shlex.quote(a) for a in sys.argv),
+            }
+        )
         output["overlength"] = overlength_stats
         if args.out_overlength_json:
             out_json = Path(args.out_overlength_json)
             out_json.parent.mkdir(parents=True, exist_ok=True)
-            out_json.write_text(
-                json.dumps(overlength_stats, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+            with out_json.open("w", encoding="utf-8", newline="\n") as f:
+                json.dump(overlength_stats, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+
+    if not output:
+        parser.error("Provide (--data_path and --out_csv_path) and/or (--train_data_path and --s_prime_train_path).")
 
     print(json.dumps(output, indent=2, ensure_ascii=False))
 

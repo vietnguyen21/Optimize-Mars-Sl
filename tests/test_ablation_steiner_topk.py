@@ -1,4 +1,5 @@
 import csv
+import importlib.util
 import json
 from pathlib import Path
 import sqlite3
@@ -16,7 +17,7 @@ from scripts.export_s_prime import export_s_prime
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MINI_DATA = REPO_ROOT / "data" / "mini" / "mini_bird.jsonl"
 MINI_DB_DIR = REPO_ROOT / "data" / "mini"
-COMMIT = "7dd30c19b944cd32c449391dcc5fef2a20235f8b"
+COMMIT = "e599095f674678c05b56477f04a5fe27703f15f9"
 
 
 class _DummyTokenizer:
@@ -32,6 +33,10 @@ class _DummyTokenizer:
 
 
 class TestAblationSteinerTopK(unittest.TestCase):
+    @unittest.skipUnless(
+        importlib.util.find_spec("sqlglot") is not None,
+        "sqlglot is required",
+    )
     def test_ablation_csv_schema_and_same_n(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_csv = Path(tmp) / "ablation_steiner_topk.csv"
@@ -42,9 +47,14 @@ class TestAblationSteinerTopK(unittest.TestCase):
                 retriever_checkpoint=None,
                 top_ks=(25,),
                 allow_lexical=True,
+                commit=COMMIT,
             )
             self.assertEqual(len(rows), 2)
             self.assertTrue(out_csv.is_file())
+
+            # CSV must use LF-only line endings (no CR bytes)
+            raw_bytes = out_csv.read_bytes()
+            self.assertNotIn(b"\r", raw_bytes)
 
             with out_csv.open("r", encoding="utf-8", newline="") as f:
                 reader = csv.DictReader(f)
@@ -57,7 +67,15 @@ class TestAblationSteinerTopK(unittest.TestCase):
             self.assertEqual(csv_rows[0]["tpr_at_25"], csv_rows[1]["tpr_at_25"])
             self.assertGreater(int(csv_rows[0]["n"]), 0)
 
-    def test_steiner_connects_bridge_table_where_topk_disconnects(self):
+            # Sidecar metadata records commit, checkpoint, and input sha256
+            meta_file = out_csv.with_suffix(".meta.json")
+            self.assertTrue(meta_file.is_file())
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["commit"], COMMIT)
+            self.assertEqual(meta["retriever_checkpoint"], "lexical_ablation")
+            self.assertEqual(len(meta["input_sha256"]), 64)
+
+    def test_steiner_connects_bridge_table_where_topk_disconnects_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_dir = Path(tmp) / "dbs"
             db_dir.mkdir(parents=True, exist_ok=True)
@@ -99,7 +117,16 @@ class TestAblationSteinerTopK(unittest.TestCase):
                 retriever_checkpoint=None,
                 top_ks=(2,),
                 allow_lexical=True,
+                commit=COMMIT,
             )
+
+            # Verify LF line endings and sidecar metadata without requiring sqlglot
+            self.assertNotIn(b"\r", out_csv.read_bytes())
+            meta_file = out_csv.with_suffix(".meta.json")
+            self.assertTrue(meta_file.is_file())
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["commit"], COMMIT)
+            self.assertEqual(len(meta["input_sha256"]), 64)
 
             by_method = {r["method"]: r for r in rows}
             self.assertEqual(by_method["steiner_tree"]["join_connected_rate"], 1.0)
@@ -108,6 +135,18 @@ class TestAblationSteinerTopK(unittest.TestCase):
                 by_method["steiner_tree"]["mean_s_prime_cols"],
                 by_method["top_k"]["mean_s_prime_cols"],
             )
+
+            # Second write to the same output path must be refused
+            with self.assertRaises(FileExistsError):
+                run_ablation_steiner_topk(
+                    data_path=data_path,
+                    db_dir=db_dir,
+                    out_csv_path=out_csv,
+                    retriever_checkpoint=None,
+                    top_ks=(2,),
+                    allow_lexical=True,
+                    commit=COMMIT,
+                )
 
     def test_count_s_prime_overlength(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,6 +173,7 @@ class TestAblationSteinerTopK(unittest.TestCase):
             self.assertGreater(all_kept["n"], 0)
             self.assertEqual(all_kept["n_kept"], all_kept["n"])
             self.assertEqual(all_kept["n_dropped_overlength"], 0)
+            self.assertEqual(all_kept["prompt_format"], "v2")
 
             # Tiny max_length drops all examples
             all_dropped = count_s_prime_overlength(
