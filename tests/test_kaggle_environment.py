@@ -90,9 +90,11 @@ class TestKaggleEnvironment(unittest.TestCase):
                  patch('src.training.environment.cuda_stack',return_value={'torch':torch_version}), \
                  patch('src.training.environment.requirements',return_value={}), \
                  patch.dict(sys.modules,torch=SimpleNamespace(__version__=torch_version,version=SimpleNamespace(cuda='12.6'),cuda=SimpleNamespace(is_available=lambda:True))), \
-                 patch('subprocess.check_call',side_effect=self.bootstrap_context(d,[])) as calls:
+                 patch('subprocess.check_call',side_effect=self.bootstrap_context(d,[])) as calls, \
+                 patch('subprocess.run',return_value=SimpleNamespace(returncode=0,stdout='No broken requirements found.\n',stderr='')) as checks:
                 install_dependencies(ROOT,'grounding')
-                self.assertEqual(calls.call_count,3)
+                self.assertEqual(calls.call_count,2)
+                self.assertEqual(checks.call_count,1)
                 dry_run = calls.call_args_list[0].args[0]
                 self.assertIn('--only-binary=:all:',dry_run)
                 self.assertIn('--dry-run',dry_run)
@@ -223,9 +225,11 @@ class TestKaggleEnvironment(unittest.TestCase):
              patch('src.training.environment.cuda_stack',return_value={'torch':'2.5.1+cu121'}), \
              patch('src.training.environment.requirements',return_value={}), \
              patch.dict(sys.modules,torch=SimpleNamespace(__version__='2.5.1+cu121',version=SimpleNamespace(cuda='12.1'),cuda=SimpleNamespace(is_available=lambda:True))), \
-             patch('subprocess.check_call',side_effect=self.bootstrap_context(d, [])) as calls:
+             patch('subprocess.check_call',side_effect=self.bootstrap_context(d, [])) as calls, \
+             patch('subprocess.run',return_value=SimpleNamespace(returncode=0,stdout='No broken requirements found.\n',stderr='')) as checks:
             install_dependencies(ROOT,'system1')
-            self.assertEqual(calls.call_count,3)  # dry-run, install, pip check
+            self.assertEqual(calls.call_count,2)  # dry-run, install
+            self.assertEqual(checks.call_count,1)  # pip check
             snapshot=json.loads((Path(d)/'dependency_snapshot.json').read_text())
             self.assertEqual(snapshot['protected_cuda_stack']['torch'],'2.5.1+cu121')
             self.assertNotIn('download_info',snapshot)

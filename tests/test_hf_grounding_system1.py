@@ -53,7 +53,7 @@ class NativeGroundingSystem1(unittest.TestCase):
                        attention_probs_dropout_prob=0.,max_position_embeddings=128))
         model.save_pretrained(base)
         source=self.root/'sentence'
-        initial=SentenceTransformer(modules=[models.Transformer(str(base),max_seq_length=64),models.Pooling(32)])
+        initial=SentenceTransformer(modules=[models.Transformer(str(base),max_seq_length=64),models.Pooling(32)],device='cpu')
         initial.save(str(source))
         cards=self.root/'cards.json';data=self.root/'questions.json'
         cards.write_text(json.dumps([dict(db_id='db',table_name='t',column_name=c) for c in ['id','amount','other']]))

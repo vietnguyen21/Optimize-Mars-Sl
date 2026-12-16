@@ -41,7 +41,7 @@ class KagglePaths:
 
 # Preinstalled image packages the project never imports. A pip check line is ignored only when one of
 # these is the package making the complaint, so a conflict involving a project package still fails.
-PIP_CHECK_IGNORED_REQUIRERS = frozenset({'ibis-framework', 'ipython'})
+PIP_CHECK_IGNORED_REQUIRERS = frozenset({'google-adk', 'google-genai', 'gradio', 'ibis-framework', 'ipython'})
 
 
 def pip_check_problems(output, profile_packages=()):
