@@ -97,7 +97,8 @@ class CandidateGenerator:
         num_candidates: Optional[int] = None,
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
-        top_k: Optional[int] = None
+        top_k: Optional[int] = None,
+        candidate_id: Optional[int] = None,
     ) -> List[SQLCandidate]:
         """
         Generates K candidate trajectories (where K is typically in [8, 16]).
@@ -138,11 +139,15 @@ class CandidateGenerator:
 
         # If a live HuggingFace model and tokenizer are available, run model.generate
         if self.model is not None and self.tokenizer is not None:
-            return self._generate_with_model(question, k, temp, p, k_val, sub_schema, evidence)
+            return self._generate_with_model(
+                question, k, temp, p, k_val, sub_schema, evidence, start_idx=candidate_id or 0
+            )
 
         if not self.dry_run:
             raise RuntimeError("Real generation requires a loaded model and tokenizer; use dry_run=True only for fixtures")
-        return self._generate_ablation_trajectories(question, gold_sql, k, temp)
+        return self._generate_ablation_trajectories(
+            question, gold_sql, k, temp, start_idx=candidate_id or 0
+        )
 
     def _generate_with_model(
         self,
@@ -152,7 +157,8 @@ class CandidateGenerator:
         top_p: float,
         top_k: int,
         sub_schema: Optional[CompactSubSchema],
-        evidence: Optional[str] = ""
+        evidence: Optional[str] = "",
+        start_idx: int = 0,
     ) -> List[SQLCandidate]:
         """Sample serially to keep K independent rollouts within one T4's memory."""
         import torch
@@ -200,7 +206,7 @@ class CandidateGenerator:
             answer_match = re.search(r"<answer>(.*?)</answer>", text, re.S)
             reasoning = reasoning_match.group(1).strip() if reasoning_match else ""
             sql = answer_match.group(1).strip() if answer_match else ""
-            candidates.append(SQLCandidate(candidate_id=idx, sql=sql,
+            candidates.append(SQLCandidate(candidate_id=start_idx + idx, sql=sql,
                                            reasoning=reasoning, logprob=logprob))
             del outputs, generated, transitions
         return candidates
@@ -210,7 +216,8 @@ class CandidateGenerator:
         question: str,
         gold_sql: Optional[str],
         num_candidates: int,
-        temperature: float
+        temperature: float,
+        start_idx: int = 0,
     ) -> List[SQLCandidate]:
         """
         Produces diverse candidate trajectories for ablation studies and smoke tests.
@@ -218,17 +225,9 @@ class CandidateGenerator:
         """
         candidates: List[SQLCandidate] = []
         base_sql = gold_sql.strip() if gold_sql else "SELECT 1;"
-
-        # Candidate 0: Primary policy beam (direct execution)
         clean_base = base_sql.rstrip(";")
-        candidates.append(SQLCandidate(
-            candidate_id=0,
-            sql=f"{clean_base};",
-            reasoning=f"Identified primary entity relations for question: '{question}'. Constructed optimal relational join projection.",
-            logprob=-0.05 / max(0.1, temperature)
-        ))
 
-        # Diverse structural rollout variations for candidates 1 to k-1
+        # Diverse structural rollout variations for candidates i >= 1
         variations = [
             # 1. Alias qualification variation
             lambda s: self._add_explicit_aliases(s),
@@ -248,10 +247,20 @@ class CandidateGenerator:
             lambda s: s,
         ]
 
-        for i in range(1, num_candidates):
+        for offset in range(num_candidates):
+            i = start_idx + offset
+            if i == 0:
+                candidates.append(SQLCandidate(
+                    candidate_id=0,
+                    sql=f"{clean_base};",
+                    reasoning=f"Identified primary entity relations for question: '{question}'. Constructed optimal relational join projection.",
+                    logprob=-0.05 / max(0.1, temperature),
+                ))
+                continue
+
             var_fn = variations[(i - 1) % len(variations)]
             try:
-                if var_fn == variations[4]: # comment annotation
+                if var_fn == variations[4]:  # comment annotation
                     cand_sql = f"{clean_base} -- trajectory_{i};"
                 else:
                     cand_sql = var_fn(clean_base)
@@ -270,7 +279,7 @@ class CandidateGenerator:
                 candidate_id=i,
                 sql=cand_sql,
                 reasoning=reasoning,
-                logprob=round(logprob, 4)
+                logprob=round(logprob, 4),
             ))
 
         return candidates

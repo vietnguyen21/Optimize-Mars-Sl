@@ -83,9 +83,10 @@ class EvaluationHarness:
         self.grammar_engine = get_grammar_engine(grammar_engine_type)
         self.pv_validator = PVSQLValidator()
         self.db_probe = DBProbeEngine(max_session_queries=5, row_limit=5)
+        eff_ee_threshold = float('inf') if early_exit_threshold is None else float(early_exit_threshold)
         self.scorer = (None if validator_mode in {'v0', 'v1'} and not decision_model_path
             else LayaScorer(model_path=decision_model_path, threshold=decision_threshold,
-                early_exit_threshold=early_exit_threshold, device=scorer_device, dry_run=dry_run))
+                early_exit_threshold=eff_ee_threshold, device=scorer_device, dry_run=dry_run))
         self.security_filter = SecurityFilter()
 
     def _ground(self, question, db_id, db_file, evidence=''):
@@ -109,46 +110,62 @@ class EvaluationHarness:
         """Public inference contract deliberately cannot accept a gold SQL argument."""
         db_file = resolve_db(self.db_dir, db_id)
         sub_schema = self._ground(question, db_id, db_file, evidence)
-        eff_candidates = 1 if self.validator_mode == 'v0' else self.num_candidates
         eff_temperature = 0.0 if self.validator_mode == 'v0' else self.temperature
+        # QA-T59-01: respect greedy cap (temp == 0 -> 1 candidate) matching CandidateGenerator.generate
+        eff_candidates = 1 if (self.validator_mode == 'v0' or eff_temperature == 0) else max(1, min(self.num_candidates, 32))
         generation_input = GenerationInput(question=question, evidence=evidence,
             sub_schema=sub_schema, num_trajectories=eff_candidates,
             temperature=eff_temperature)
-        overlength = False
-        try:
-            candidates = self.candidate_generator.generate(generation_input,
-                num_candidates=eff_candidates, temperature=eff_temperature)
-        except PromptTooLongError:
-            # Counted wrong and reported; one long schema must not abort the benchmark.
-            candidates, overlength = [], True
-        if self.validator_mode == 'v0':
-            res = select_v0(candidates)
-            return {'predicted_sql': res['selected_sql'], 'confidence': 1.0 if res['selected_sql'] else 0.0,
-                    'abstained': False, 'abstention_reason': 'Prompt exceeds max_prompt_length' if overlength else None,
-                    'overlength': overlength, 'early_exited': False,
-                    'candidates': [{'candidate_id': c.candidate_id, 'sql': c.sql} for c in candidates],
-                    'grounded_tables': sub_schema.selected_tables, 'bridge_tables': sub_schema.bridge_tables_added}
-        if self.validator_mode == 'v1':
-            res = majority_vote_v1(candidates, db_file, timeout_s=30.0)
-            return {'predicted_sql': res['selected_sql'],
-                    'confidence': (res['winning_votes'] / max(1, len(candidates))) if candidates else 0.0,
-                    'abstained': False, 'abstention_reason': 'Prompt exceeds max_prompt_length' if overlength else None,
-                    'overlength': overlength, 'early_exited': False, 'candidates': res['candidate_logs'],
-                    'grounded_tables': sub_schema.selected_tables, 'bridge_tables': sub_schema.bridge_tables_added}
-        if self.validator_mode == 'v2':
+        if self.validator_mode in {'v0', 'v1', 'v2'}:
+            overlength = False
+            try:
+                candidates = self.candidate_generator.generate(generation_input,
+                    num_candidates=eff_candidates, temperature=eff_temperature)
+            except PromptTooLongError:
+                # Counted wrong and reported; one long schema must not abort the benchmark.
+                candidates, overlength = [], True
+            if self.validator_mode == 'v0':
+                res = select_v0(candidates)
+                return {'predicted_sql': res['selected_sql'], 'confidence': 1.0 if res['selected_sql'] else 0.0,
+                        'abstained': False, 'abstention_reason': 'Prompt exceeds max_prompt_length' if overlength else None,
+                        'overlength': overlength, 'early_exited': False, 'num_candidates_generated': len(candidates),
+                        'candidates': [{'candidate_id': c.candidate_id, 'sql': c.sql} for c in candidates],
+                        'grounded_tables': sub_schema.selected_tables, 'bridge_tables': sub_schema.bridge_tables_added}
+            if self.validator_mode == 'v1':
+                res = majority_vote_v1(candidates, db_file, timeout_s=30.0)
+                return {'predicted_sql': res['selected_sql'],
+                        'confidence': (res['winning_votes'] / max(1, len(candidates))) if candidates else 0.0,
+                        'abstained': False, 'abstention_reason': 'Prompt exceeds max_prompt_length' if overlength else None,
+                        'overlength': overlength, 'early_exited': False, 'num_candidates_generated': len(candidates),
+                        'candidates': res['candidate_logs'],
+                        'grounded_tables': sub_schema.selected_tables, 'bridge_tables': sub_schema.bridge_tables_added}
             scores = self.scorer.score_candidates_parallel(question, sub_schema.ddl_statements, [c.sql for c in candidates]) if candidates else []
             res = select_v2(candidates, scores, tau=self.scorer.threshold)
             return {'predicted_sql': res['selected_sql'], 'confidence': res['confidence'],
                     'abstained': res['abstained'],
                     'abstention_reason': None if not res['abstained'] else (
                         'Prompt exceeds max_prompt_length' if overlength else 'Best System-1 score below tau'),
-                    'overlength': overlength, 'early_exited': False,
+                    'overlength': overlength, 'early_exited': False, 'num_candidates_generated': len(candidates),
                     'candidates': [{'candidate_id': c.candidate_id, 'sql': c.sql, 'system1_score': s} for c, s in zip(candidates, scores)],
                     'grounded_tables': sub_schema.selected_tables, 'bridge_tables': sub_schema.bridge_tables_added}
         self.db_probe.reset_counter()
-        best, best_score, early_exited = None, 0.0, False
+        best, best_score, early_exited, overlength = None, 0.0, False, False
         validation_logs = []
-        for candidate in candidates:
+        num_candidates_generated = 0
+        for idx in range(eff_candidates):
+            single_input = GenerationInput(question=question, evidence=evidence,
+                sub_schema=sub_schema, num_trajectories=1, temperature=eff_temperature)
+            try:
+                # QA-T59-02: call directly without swallowing TypeError
+                batch = self.candidate_generator.generate(single_input,
+                    num_candidates=1, temperature=eff_temperature, candidate_id=idx)
+            except PromptTooLongError:
+                overlength = True
+                break
+            if not batch:
+                break
+            candidate = batch[0]
+            num_candidates_generated += 1
             grammar_ok, grammar_error = self.grammar_engine.validate_sql_syntax(candidate.sql)
             if not grammar_ok:
                 validation_logs.append({'candidate_id': candidate.candidate_id,
@@ -171,7 +188,8 @@ class EvaluationHarness:
                 'abstention_reason': None if best is not None else (
                     'Prompt exceeds max_prompt_length' if overlength else 'No candidate passed all gates'),
                 'overlength': overlength,
-                'early_exited': early_exited, 'candidates': validation_logs,
+                'early_exited': early_exited, 'num_candidates_generated': num_candidates_generated,
+                'candidates': validation_logs,
                 'grounded_tables': sub_schema.selected_tables,
                 'bridge_tables': sub_schema.bridge_tables_added}
 
