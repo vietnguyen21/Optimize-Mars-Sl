@@ -329,11 +329,11 @@ def run_decision_model_training(
 def _decision_margins(logits: Any) -> Any:
     """Extract scalar decision margin matching LayaScorer (2-class diff or 1-class logit)."""
     logits = logits.float()
-    if logits.ndim == 2 and logits.shape[-1] == 2:
+    if logits.ndim != 2 or logits.shape[-1] not in (1, 2):
+        raise ValueError(f"System-1 classifier must have 1 or 2 logits, got shape {tuple(logits.shape)}")
+    if logits.shape[-1] == 2:
         return logits[:, 1] - logits[:, 0]
-    if logits.ndim == 2 and logits.shape[-1] == 1:
-        return logits[:, 0]
-    return logits.view(-1)
+    return logits[:, 0]
 
 
 def parse_args():
@@ -491,13 +491,15 @@ def _train_decision(data_path, output_dir, export_dir=None, model_name_or_path='
         train,cal,test = split_candidate_groups(records,seed)
     for idx, row in enumerate(train):
         if calibration_path is not None or 'split' in row:
-            assert row.get('split') == 'train', (
-                f"Training row {idx} must belong to split 'train', got {row.get('split')!r}"
-            )
+            if row.get('split') != 'train':
+                raise ValueError(
+                    f"Training row {idx} must belong to split 'train', got {row.get('split')!r}"
+                )
         if calibration_path is not None or 'question_id' in row:
-            assert str(row.get('question_id', '')).startswith('train:'), (
-                f"Training row {idx} must have question_id 'train:<line>', got {row.get('question_id')!r}"
-            )
+            if not str(row.get('question_id', '')).startswith('train:'):
+                raise ValueError(
+                    f"Training row {idx} must have question_id 'train:<line>', got {row.get('question_id')!r}"
+                )
     for split in (train,cal,test):
         for row in split:
             if row.get('label') not in (0,1) or not row.get('sql') or not row.get('schema'):

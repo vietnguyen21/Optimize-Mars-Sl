@@ -210,7 +210,7 @@ class TestW3System1LayaCPUFixture(unittest.TestCase):
         cal_path.write_text("".join(json.dumps(r) + "\n" for r in cal_rows), encoding="utf-8")
         test_path.write_text("".join(json.dumps(r) + "\n" for r in test_rows), encoding="utf-8")
 
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(ValueError, "must belong to split 'train'"):
             run_decision_model_training(
                 data_path=str(bad_train),
                 calibration_path=str(cal_path),
@@ -315,6 +315,90 @@ class TestW3System1LayaCPUFixture(unittest.TestCase):
             self.assertGreaterEqual(p, 0.0)
             self.assertLessEqual(p, 1.0)
 
+
+    def test_decision_margins_shapes_and_1logit_branch(self):
+        """QA-T57-09 & QA-T57-10: >2 logits raises ValueError; 1-logit and 2-logit branches return exact margins."""
+        import torch
+        from transformers import ModernBertConfig, ModernBertForSequenceClassification
+
+        # QA-T57-09: >2 logits (e.g. [[1., 2., 3.]]) must raise ValueError instead of flattening
+        with self.assertRaisesRegex(ValueError, "1 or 2 logits"):
+            _decision_margins(torch.tensor([[1.0, 2.0, 3.0]]))
+        with self.assertRaisesRegex(ValueError, "1 or 2 logits"):
+            _decision_margins(torch.tensor([1.0, 2.0, 3.0]))
+
+        # 2-logit branch: logits[:, 1] - logits[:, 0]
+        m2 = _decision_margins(torch.tensor([[0.25, 1.75]]))
+        self.assertEqual(tuple(m2.shape), (1,))
+        self.assertAlmostEqual(float(m2[0]), 1.5, places=6)
+
+        # QA-T57-10: 1-logit branch (tensor + 1-output model end-to-end)
+        m1 = _decision_margins(torch.tensor([[2.25]]))
+        self.assertEqual(tuple(m1.shape), (1,))
+        self.assertAlmostEqual(float(m1[0]), 2.25, places=6)
+
+        ckpt = self._build_tiny_laya_checkpoint(self.root / "laya_1logit_src")
+        one_logit_dir = self.root / "modernbert_1logit"
+        one_logit_dir.mkdir()
+        _, tok, _ = load_laya_sequence_classifier(str(ckpt), revision=None, device="cpu", local_files_only=True)
+        tok.save_pretrained(one_logit_dir)
+        cfg1 = ModernBertConfig(
+            vocab_size=len(tok),
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            max_position_embeddings=64,
+            local_attention=16,
+            global_attn_every_n_layers=1,
+            pad_token_id=0,
+            cls_token_id=2,
+            sep_token_id=3,
+            bos_token_id=2,
+            eos_token_id=3,
+            num_labels=1,
+            attn_implementation="eager",
+            reference_compile=False,
+        )
+        ModernBertForSequenceClassification(cfg1).save_pretrained(one_logit_dir)
+
+        rows = [
+            {
+                "question_id": f"train:{i // 2}",
+                "db_id": "db",
+                "split": "train",
+                "question": f"Q1L {i // 2}",
+                "schema": "CREATE TABLE t (id INT);",
+                "sql": f"SELECT {i % 2}",
+                "label": i % 2,
+            }
+            for i in range(8)
+        ]
+        tr_p = self.root / "tr_1l.jsonl"
+        ca_p = self.root / "ca_1l.jsonl"
+        te_p = self.root / "te_1l.jsonl"
+        tr_p.write_text("".join(json.dumps(r) + "\n" for r in rows[:4]), encoding="utf-8")
+        ca_p.write_text("".join(json.dumps(dict(r, split="cal_a", question_id="retrieval_dev:0")) + "\n" for r in rows[4:6]), encoding="utf-8")
+        te_p.write_text("".join(json.dumps(dict(r, split="cal_b", question_id="cal_b:0")) + "\n" for r in rows[6:8]), encoding="utf-8")
+
+        res1 = run_decision_model_training(
+            data_path=str(tr_p),
+            calibration_path=str(ca_p),
+            test_path=str(te_p),
+            output_dir=str(self.root / "out_1l"),
+            model_name_or_path=str(one_logit_dir),
+            device="cpu",
+            dry_run=False,
+            max_length=64,
+            gradient_accumulation_steps=2,
+            save_steps=1,
+            max_steps=1,
+        )
+        self.assertTrue(res1["trained"])
+        scorer1 = LayaScorer(model_path=res1["model_path"], device="cpu", dry_run=False)
+        probs1 = scorer1.score_candidates_parallel("Q1L 3", "CREATE TABLE t (id INT);", ["SELECT 0", "SELECT 1"])
+        self.assertEqual(len(probs1), 2)
+        self.assertTrue(all(0.0 <= p <= 1.0 for p in probs1))
 
 if __name__ == "__main__":
     unittest.main()
