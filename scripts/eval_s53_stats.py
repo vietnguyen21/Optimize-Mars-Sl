@@ -2,15 +2,17 @@
 
 Reads predictions.jsonl from the team Drive ``runs/`` directory (never modifying
 any run's ``metrics.json``), computes VES **once per run** using the official
-BIRD ``evaluation_ves.py`` (5 iterations by default, or 3 if slow, 30 s timeout,
-on a single machine), and computes McNemar exact binomial + paired bootstrap
+BIRD ``evaluation_ves.py`` (5 iterations by default, or 3 if slow, 30 s timeout
+per iteration, on a single machine), and computes McNemar exact binomial + paired bootstrap
 95% CI (n_resamples=10000, seed=42) for all S5.3 ablation pairs.
 
 Outputs under ``<out_dir>`` (default ``<runs_dir>/m5-stats-s53-seed42/cal_a300``):
-  * ``ves_per_run.json`` — single-pass VES per run + provenance (BIRD commit, date, machine)
+  * ``ves_per_run.json`` — single-pass VES per run and per question + provenance
+    (BIRD commit, script sha256, date, machine, SQLite version)
   * ``<pair>.json`` — one JSON file per ablation pair (status="ok" or "missing_data")
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -19,7 +21,6 @@ import platform
 import sqlite3
 import statistics
 import sys
-import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -212,100 +213,47 @@ def load_bird_ves_module(ves_script_path: Path):
     return mod
 
 
-def _clean_abnormal_bird(values: Sequence[float]) -> List[float]:
-    """Official BIRD clean_abnormal: keep values within mean +/- 3 * std."""
-    arr = np.asarray(values, dtype=np.float64)
-    if arr.size == 0:
-        return []
-    mean = float(np.mean(arr))
-    std = float(np.std(arr))
-    return [float(x) for x in arr if (mean - 3.0 * std) < x < (mean + 3.0 * std)] or [mean]
-
-
-def _execute_timed_sqlite(sql: str, db_path: Path, timeout_s: float) -> Tuple[bool, Any, float]:
-    """Execute SQLite query read-only with progress-handler timeout; return (ok, rows, elapsed_s)."""
-    if not isinstance(sql, str) or not sql.strip():
-        return False, None, 0.0
-    conn = None
-    try:
-        conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True, timeout=timeout_s)
-        conn.execute("PRAGMA query_only = ON")
-        deadline = time.monotonic() + timeout_s
-        conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-        t0 = time.perf_counter()
-        cur = conn.execute(sql.strip())
-        if cur.description is None:
-            return False, None, 0.0
-        rows = cur.fetchall()
-        elapsed = time.perf_counter() - t0
-        return True, rows, elapsed
-    except Exception:
-        return False, None, 0.0
-    finally:
-        if conn is not None:
-            conn.close()
-
-
 def make_ves_scorer(
-    ves_script_path: Optional[Path] = None,
+    ves_script_path: Optional[Path],
     iterate_num: int = DEFAULT_ITERATE_NUM,
     timeout_s: float = DEFAULT_TIMEOUT_S,
-) -> Callable[[str, str, Path], float]:
-    """Return ``score_query(pred_sql, gold_sql, db_path) -> ves_score`` (0..100+ scale).
+) -> Callable[[str, str, Path], Dict[str, Any]]:
+    """Return ``score_query(pred_sql, gold_sql, db_path) -> {ves, time_ratio, status, error}``.
 
-    When ``ves_script_path`` is provided, uses ``clean_abnormal`` and ``execute_sql``
-    (or ``iterated_execute_sql``) from the official BIRD ``evaluation_ves.py`` module.
+    Mirrors ``execute_model`` of the official BIRD ``evaluation_ves.py``: a total budget of
+    ``timeout_s * iterate_num`` per question; a timeout or an SQL error scores 0.
+    Raises here, before any scoring, when the script or ``func_timeout`` is unusable.
     """
-    bird_mod = load_bird_ves_module(ves_script_path) if ves_script_path is not None else None
-    clean_fn = getattr(bird_mod, "clean_abnormal", _clean_abnormal_bird) if bird_mod is not None else _clean_abnormal_bird
+    if ves_script_path is None:
+        raise ValueError("VES needs --ves-script (official BIRD evaluation_ves.py), or use --skip-ves")
+    from func_timeout import FunctionTimedOut, func_timeout  # type: ignore
 
-    def score_query(pred_sql: str, gold_sql: str, db_path: Path) -> float:
+    iterated_execute_sql = getattr(load_bird_ves_module(ves_script_path), "iterated_execute_sql", None)
+    if not callable(iterated_execute_sql):
+        raise AttributeError(f"{ves_script_path} has no iterated_execute_sql; not the official BIRD script")
+
+    def zero(status: str, error: Optional[str] = None) -> Dict[str, Any]:
+        return {"ves": 0.0, "time_ratio": 0.0, "status": status, "error": error}
+
+    def score_query(pred_sql: str, gold_sql: str, db_path: Path) -> Dict[str, Any]:
         if not isinstance(pred_sql, str) or not pred_sql.strip():
-            return 0.0
-        if bird_mod is not None and hasattr(bird_mod, "iterated_execute_sql"):
-            # Official BIRD evaluation_ves.py signature:
-            # iterated_execute_sql(predicted_sql, ground_truth, db_path, iterate_num) -> float (time_ratio)
-            # BIRD's execute_model wraps this in func_timeout + try/except so invalid SQL or timeouts return 0.
-            try:
-                try:
-                    from func_timeout import func_timeout  # type: ignore
-                    time_ratio = float(
-                        func_timeout(
-                            timeout_s,
-                            bird_mod.iterated_execute_sql,
-                            args=(pred_sql, gold_sql, str(db_path), iterate_num),
-                        )
-                    )
-                except ImportError:
-                    time_ratio = float(bird_mod.iterated_execute_sql(pred_sql, gold_sql, str(db_path), iterate_num))
-            except Exception:
-                return 0.0
-            return math.sqrt(time_ratio) * 100.0 if time_ratio > 0 else 0.0
-
-        # Fallback / direct implementation matching BIRD evaluation_ves.py formula with 30s timeout.
-        p_ok, p_rows, _ = _execute_timed_sqlite(pred_sql, db_path, timeout_s)
-        g_ok, g_rows, _ = _execute_timed_sqlite(gold_sql, db_path, timeout_s)
-        if not (p_ok and g_ok and set(p_rows or []) == set(g_rows or [])):
-            return 0.0
-
-        pred_times: List[float] = []
-        gold_times: List[float] = []
-        for _ in range(iterate_num):
-            ok_p, _, dt_p = _execute_timed_sqlite(pred_sql, db_path, timeout_s)
-            ok_g, _, dt_g = _execute_timed_sqlite(gold_sql, db_path, timeout_s)
-            if not (ok_p and ok_g):
-                return 0.0
-            pred_times.append(dt_p)
-            gold_times.append(dt_g)
-
-        pred_clean = clean_fn(pred_times)
-        gold_clean = clean_fn(gold_times)
-        mean_pred = float(np.mean(pred_clean)) if pred_clean else 0.0
-        mean_gold = float(np.mean(gold_clean)) if gold_clean else 0.0
-        if mean_pred <= 0.0:
-            return 0.0
-        time_ratio = mean_gold / mean_pred
-        return math.sqrt(time_ratio) * 100.0 if time_ratio > 0 else 0.0
+            return zero("error", "empty predicted SQL")
+        try:
+            time_ratio = float(
+                func_timeout(
+                    timeout_s * iterate_num,
+                    iterated_execute_sql,
+                    args=(pred_sql, gold_sql, str(db_path), iterate_num),
+                )
+            )
+            ves = math.sqrt(time_ratio) * 100.0
+        except FunctionTimedOut:  # a BaseException, so ``except Exception`` does not catch it
+            return zero("timeout", f"exceeded {timeout_s * iterate_num:g} s")
+        except Exception as exc:
+            return zero("error", f"{type(exc).__name__}: {exc}"[:200])
+        if time_ratio == 0:  # the official function returns 0 only when the result sets differ
+            return zero("mismatch")
+        return {"ves": ves, "time_ratio": time_ratio, "status": "ok", "error": None}
 
     return score_query
 
@@ -314,20 +262,22 @@ def compute_run_ves(
     predictions: List[Dict[str, Any]],
     gold_map: Dict[str, Dict[str, str]],
     db_dir: Path,
-    score_query_fn: Callable[[str, str, Path], float],
-) -> float:
-    """Compute mean VES across all questions in a single run (called ONCE per run)."""
+    score_query_fn: Callable[[str, str, Path], Dict[str, Any]],
+) -> Tuple[float, List[Dict[str, Any]]]:
+    """Return (mean VES over all questions, per-question rows) for a single run (called ONCE per run)."""
     if not predictions:
         raise ValueError("Cannot compute VES on empty predictions")
-    scores: List[float] = []
+    per_question: List[Dict[str, Any]] = []
     for row in predictions:
         qid = row["question_id"]
         if qid not in gold_map:
             raise KeyError(f"question_id {qid!r} not found in gold data")
         gold_info = gold_map[qid]
-        db_path = resolve_db_path(db_dir, row.get("db_id", gold_info["db_id"]))
-        scores.append(float(score_query_fn(row.get("pred_sql", ""), gold_info["gold_sql"], db_path)))
-    return float(sum(scores) / len(scores))
+        db_id = row.get("db_id", gold_info["db_id"])
+        db_path = resolve_db_path(db_dir, db_id)
+        score = score_query_fn(row.get("pred_sql", ""), gold_info["gold_sql"], db_path)
+        per_question.append({"question_id": qid, "db_id": db_id, **score})
+    return float(sum(q["ves"] for q in per_question) / len(per_question)), per_question
 
 
 def run_s53_stats(
@@ -346,9 +296,11 @@ def run_s53_stats(
     compute_ves: bool = True,
 ) -> Dict[str, Any]:
     """Execute S5.3 VES (once per run) and pairwise ablation statistics."""
+    # Built first: unusable VES inputs must stop the run before any output exists.
+    score_query_fn = make_ves_scorer(ves_script_path, iterate_num=iterate_num, timeout_s=timeout_s) if compute_ves else None
+    ves_script_sha256 = hashlib.sha256(ves_script_path.read_bytes()).hexdigest() if compute_ves else None
     out_dir.mkdir(parents=True, exist_ok=True)
     gold_map = load_gold_map(data_path) if compute_ves else {}
-    score_query_fn = make_ves_scorer(ves_script_path, iterate_num=iterate_num, timeout_s=timeout_s) if compute_ves else None
 
     loaded_preds: Dict[str, List[Dict[str, Any]]] = {}
     missing_reasons: Dict[str, str] = {}
@@ -369,7 +321,7 @@ def run_s53_stats(
         ex_pct = 100.0 * sum(bool(r["ex"]) for r in preds) / len(preds)
         ves_val: Optional[float] = None
         if compute_ves and score_query_fn is not None:
-            ves_val = compute_run_ves(preds, gold_map, db_dir, score_query_fn)
+            ves_val, per_question = compute_run_ves(preds, gold_map, db_dir, score_query_fn)
         ves_entries[run_key] = {
             "status": "ok",
             "predictions_path": str(pred_path),
@@ -377,6 +329,8 @@ def run_s53_stats(
             "ex": ex_pct,
             "ves": ves_val,
         }
+        if compute_ves:
+            ves_entries[run_key]["per_question"] = per_question
 
     ves_payload = {
         "split": "cal_a300",
@@ -384,8 +338,10 @@ def run_s53_stats(
         "iterate_num": iterate_num,
         "timeout_s": timeout_s,
         "ves_script": str(ves_script_path) if ves_script_path else None,
+        "ves_script_sha256": ves_script_sha256,
         "ves_commit": ves_commit,
         "ves_date": ves_date,
+        "sqlite_version": sqlite3.sqlite_version,
         "machine": {
             "node": platform.node(),
             "system": platform.system(),
@@ -491,7 +447,7 @@ def main() -> None:
     parser.add_argument("--ves-commit", default=None, help="Git commit hash of official BIRD evaluation_ves.py")
     parser.add_argument("--ves-date", default=None, help="Date (YYYY-MM-DD) evaluation_ves.py was fetched")
     parser.add_argument("--iterate-num", type=int, default=DEFAULT_ITERATE_NUM, help="VES iterations (5, or 3 if slow)")
-    parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S, help="SQLite query timeout in seconds")
+    parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S, help="VES timeout in seconds per iteration (budget per question: this * iterate-num)")
     parser.add_argument("--expected-n", type=int, default=EXPECTED_N)
     parser.add_argument("--n-resamples", type=int, default=DEFAULT_N_RESAMPLES)
     parser.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED)
