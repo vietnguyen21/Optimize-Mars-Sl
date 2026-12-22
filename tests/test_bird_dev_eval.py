@@ -747,24 +747,37 @@ class TestBirdDevEval(unittest.TestCase):
             _write_jsonl(v1_dir / "summary_bird_dev.json", [])
             (vote,) = commands()
             self.assertEqual(vote[vote.index("--v0-predictions") + 1], str(v0))
-            self.assertNotIn("--v0f", vote, "V0-F is off by default")
 
-            # V0-F: triggered questions only, in its own folder, and never without the K=1 predictions.
-            for v1_flag in ("", "1"):
-                gen, vote = commands(RUN_S54_V0F="1", RUN_S54_V1=v1_flag)
-                self.assertEqual(names([gen, vote]), ["generate_candidates.py", "eval_validator_baselines.py"])
-                self.assertEqual(gen[gen.index("--triggered-by") + 1], str(v0))
-                self.assertEqual(gen[gen.index("--out-dir") + 1], str(v1_dir))
-                self.assertEqual(vote[vote.index("--candidates") + 1],
-                                 str(v1_dir / "triggered" / "candidates_bird_dev.jsonl"))
-                self.assertEqual(vote[vote.index("--out-dir") + 1], str(v1_dir / "triggered" / "v1"))
+            # A full V1 run also scores V0-F, with or without RUN_S54_V0F.
+            (v1_dir / "summary_bird_dev.json").unlink()
+            for v0f_flag in ("", "1"):
+                gen, vote = commands(RUN_S54_V0F=v0f_flag)
+                self.assertNotIn("--triggered-by", gen)
+                self.assertEqual(vote[vote.index("--candidates") + 1], str(v1_dir / "candidates_bird_dev.jsonl"))
+                self.assertEqual(vote[vote.index("--out-dir") + 1], str(v1_dir / "v1"))
                 self.assertEqual(vote[vote.index("--v0-predictions") + 1], str(v0))
                 self.assertIn("--v0f", vote)
+            # RUN_S54_V0F alone: triggered questions only, in its own folder.
+            gen, vote = commands(RUN_S54_V0F="1", RUN_S54_V1="")
+            self.assertEqual(names([gen, vote]), ["generate_candidates.py", "eval_validator_baselines.py"])
+            self.assertEqual(gen[gen.index("--triggered-by") + 1], str(v0))
+            self.assertEqual(gen[gen.index("--out-dir") + 1], str(v1_dir))
+            self.assertEqual(vote[vote.index("--candidates") + 1],
+                             str(v1_dir / "triggered" / "candidates_bird_dev.jsonl"))
+            self.assertEqual(vote[vote.index("--out-dir") + 1], str(v1_dir / "triggered" / "v1"))
+            self.assertEqual(vote[vote.index("--v0-predictions") + 1], str(v0))
+            self.assertIn("--v0f", vote)
+            self.assertEqual(names(commands(RUN_S54_V1="")), ["eval_generator_only.py"], "both off")
+
+            # Without the K=1 predictions: V0-F alone stops, a full V1 run is scored without V0-F.
             v0.unlink()
             with self.assertRaisesRegex(FileNotFoundError, "RUN_S54_V0F needs"):
-                commands(RUN_S54_V0F="1")
-            (vote,) = commands()
-            self.assertNotIn("--triggered-by", vote)
+                commands(RUN_S54_V0F="1", RUN_S54_V1="")
+            for v0f_flag in ("", "1"):
+                gen, vote = commands(RUN_S54_V0F=v0f_flag)
+                self.assertNotIn("--triggered-by", gen)
+                self.assertNotIn("--v0f", vote)
+                self.assertNotIn("--v0-predictions", vote)
 
 
 class FakeSampler:

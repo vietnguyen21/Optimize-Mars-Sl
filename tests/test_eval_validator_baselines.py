@@ -350,12 +350,13 @@ class TestV0F(unittest.TestCase):
             {"pragma": 2, "comment_only": 2, "only_semicolons": 2, "multiple_statements": 1, "begin": 2,
              "other_non_query": 1, "n_sql": 15})
 
-    def run_main(self, split, stem, n_split, v0, cand_ids, *extra, expected_n=None):
+    def run_main(self, split, stem, n_split, v0, cand_ids, *extra, expected_n=None,
+                 sqls=("SELECT 0",) + ("SELECT v FROM items",) * 3, edit=lambda rows: rows):
         paths = [self.root / f"{name}.jsonl" for name in (stem, "cands", "v0")]
         evb.write_jsonl_lf(paths[0], [{"db_id": "db1"}] * n_split)
-        evb.write_jsonl_lf(paths[1], [
-            {"question_id": q, "db_id": "db1", "split": split, "sample_idx": s, "sql": sql, "exec_match": s > 0}
-            for q in cand_ids for s, sql in enumerate(("SELECT 0", "SELECT v FROM items", "SELECT v FROM items"))])
+        evb.write_jsonl_lf(paths[1], edit([
+            {"question_id": q, "db_id": "db1", "split": split, "sample_idx": s, "sql": sql,
+             "exec_match": sql == "SELECT v FROM items"} for q in cand_ids for s, sql in enumerate(sqls)]))
         evb.write_jsonl_lf(paths[2], v0)
         out = self.root / "out"
         argv = ["x", "--candidates", str(paths[1]), "--split", split, "--db-dir", str(self.root), "--out-dir",
@@ -376,7 +377,7 @@ class TestV0F(unittest.TestCase):
                          tuple(evb.sha256_file(str(self.root / name)) for name in ("v0.jsonl", "cands.jsonl")))
         self.assertIn("non-negative by construction", f["v0f_vs_v0"])
         self.assertEqual(f["executor_sensitive_sql"]["v0_pred_sql"]["begin"], 1)
-        self.assertEqual(f["executor_sensitive_sql"]["v1_candidates"]["n_sql"], 9)
+        self.assertEqual(f["executor_sensitive_sql"]["v1_candidates"]["n_sql"], 12)
         self.assertEqual(set(s["comparisons"]), {"v1_vs_v0_cal_b", "v1_vs_v0f_cal_b"})
         c = s["comparisons"]["v1_vs_v0f_cal_b"]
         self.assertEqual((c["n"], c["a_correct"], c["b_correct"]), (4, 3, 2))
@@ -400,6 +401,33 @@ class TestV0F(unittest.TestCase):
         self.assertEqual((f["v0f_correct"], f["n_triggered"], f["generations_per_question_nominal"]), (1, 0, 1))
         self.assertIsNone(f["rescued_per_triggered"])
         self.assertIsNone(f["rescued_per_triggered_ci95_exact"])
+
+    def test_cli_majority_wrong_minority_right(self):
+        v0 = [self.v0(0, exec_ok=False), self.v0(1, ex=True)]
+        out, s = self.run_main("cal_b", "cal_b", 2, v0, ["cal_b:0", "cal_b:1"], "--v0f", expected_n=2,
+                               sqls=("SELECT v FROM items",) + ("SELECT 0",) * 3)
+        self.assertEqual([(r["sample_idx"], r["ex"]) for r in evb.read_jsonl_lf(str(out / "v1_cal_b_predictions.jsonl"))],
+                         [(1, False), (1, False)])
+        self.assertEqual([(r["v1_ex"], r["v0f_ex"]) for r in evb.read_jsonl_lf(str(out / "v0f_cal_b.jsonl"))],
+                         [(False, False), (False, True)])
+        self.assertEqual((s["v1_correct"], s["first_candidate_correct"], s["v0f"]["n_rescued"]), (0, 2, 0))
+
+    def test_cli_needs_all_four_samples(self):
+        v0 = [self.v0(0, ex=True), self.v0(1, exec_ok=False)]
+        for name, edit, message in (
+            ("one sample each", lambda rows: [r for r in rows if r["sample_idx"] == 0], r"cal_b:0: .*got \[0\]"),
+            ("triggered lacks one", lambda rows: rows[:6] + rows[7:], r"cal_b:1: .*got \[0, 1, 3\]"),
+            ("extra", lambda rows: rows + [dict(rows[-1], sample_idx=4)], r"cal_b:1: .*got \[0, 1, 2, 3, 4\]"),
+            ("shifted", lambda rows: [dict(r, sample_idx=r["sample_idx"] + 1) for r in rows], r"cal_b:0: .*got \[1, 2, 3, 4\]"),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                self.run_main("cal_b", "cal_b", 2, v0, ["cal_b:0", "cal_b:1"], "--v0f", expected_n=2, edit=edit)
+        self.assertEqual(list((self.root / "out").iterdir()), [])
+
+    def test_cli_timeout_is_30(self):
+        for value in ("29", "60"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "--timeout-s 30"):
+                self.run_main("cal_b", "cal_b", 1, [self.v0(0)], ["cal_b:0"], "--v0f", "--timeout-s", value, expected_n=1)
 
     def test_cli_refusals_write_no_scores(self):
         with self.assertRaisesRegex(ValueError, "exactly 353 questions, got 1"):

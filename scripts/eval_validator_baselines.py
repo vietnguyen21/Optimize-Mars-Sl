@@ -23,7 +23,7 @@ from src.training.runtime import resolve_db
 from src.validation.majority_vote import majority_vote_v1, select_v0, select_v2
 
 V0F_EXPECTED_N = {"cal_a": 300, "cal_b": 353, "bird_dev": 1534}  # questions of one frozen V0 predictions.jsonl
-V0F_K = 4  # nominal samples per triggered question
+V0F_K = 4  # samples per question; sample_idx is exactly 0..3
 
 
 def read_jsonl_lf(path: str) -> List[Dict[str, Any]]:
@@ -639,6 +639,8 @@ def main() -> None:
 
     if args.v0f and not (args.v0_predictions and args.split_file):
         raise SystemExit("--v0f requires --v0-predictions and --split-file")
+    if args.v0f and args.timeout_s != 30:
+        raise SystemExit("--v0f requires --timeout-s 30, the V0 execution timeout (M22)")
 
     default_n = {"cal_a": 662, "cal_b": 353, "bird_dev": 1534}[args.split]
     total_n = args.total_questions if args.total_questions is not None else default_n
@@ -648,6 +650,11 @@ def main() -> None:
     cand_rows = read_jsonl_lf(args.candidates)
     # Under --v0f an empty file is valid: nothing triggered, or only over-length prompts.
     grouped = {} if args.v0f and not cand_rows else validate_and_group_candidates(cand_rows, expected_split=args.split)
+    if args.v0f:
+        for qid, (_, cands) in grouped.items():
+            idxs = [c["sample_idx"] for c in cands]
+            if idxs != list(range(V0F_K)):
+                raise ValueError(f"{qid}: --v0f needs sample_idx exactly 0..{V0F_K - 1}, got {idxs}")
     split_map = load_split_map(args.split_file, args.split) if args.split_file else None
     question_order, n_total, n_present = resolve_question_order(grouped, total_n, split_map=split_map)
 
