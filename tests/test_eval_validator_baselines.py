@@ -1,5 +1,6 @@
 """CPU unit tests for scripts/eval_validator_baselines.py (QA-T62-06, QA-T62-07, U6/U8)."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -177,6 +178,31 @@ class TestEvalValidatorBaselines(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("cal-B", proc.stderr)
+
+    def test_cal_a_cal_b_outputs_unchanged(self):
+        """sha256 of the per-question files written at d2c46ee, before bird_dev was added (T78)."""
+        for split, stem, n, sha in (
+            ("cal_a", "retrieval_dev", 662, "12fa7bd319516af1dd7623b5befb5a1ddd130c05dab0aab846234585b34f0e0c"),
+            ("cal_b", "cal_b", 353, "223304a81400245b2412c2ad2c90a1b11cac1e5cdc97859acfc3fc6908b2464b"),
+        ):
+            with self.subTest(split=split):
+                root = Path(self.db_dir) / split
+                split_file, cands, v0 = (root / f"{name}.jsonl" for name in (stem, "cands", "v0"))
+                evb.write_jsonl_lf(split_file, [{"db_id": "db1"}] * n)
+                evb.write_jsonl_lf(cands, [
+                    {"question_id": f"{stem}:{q}", "db_id": "db1", "split": split, "sample_idx": s,
+                     "sql": sql, "exec_match": sql == "SELECT v FROM items"}
+                    for q in range(3) for s, sql in enumerate(("SELECT 0", "SELECT v FROM items", "SELECT v FROM items"))])
+                evb.write_jsonl_lf(v0, [{"question_id": f"{stem}:{q}", "db_id": "db1", "ex": q == 0} for q in range(2)])
+                argv = ["x", "--candidates", str(cands), "--split", split, "--db-dir", self.db_dir, "--out-dir",
+                        str(root / "out"), "--split-file", str(split_file), "--v0-predictions", str(v0)]
+                with mock.patch.object(sys, "argv", argv):
+                    evb.main()
+                names = (f"v1_{split}_predictions", f"first_candidate_{split}_predictions", f"v1_{split}_vs_v0")
+                blob = b"".join((root / "out" / f"{name}.jsonl").read_bytes() for name in names)
+                self.assertEqual(hashlib.sha256(blob).hexdigest(), sha)
+                summary = json.loads((root / "out" / f"{split}_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual((summary["n"], summary["v1_correct"], summary["first_candidate_correct"]), (n, 3, 0))
 
     def test_mcnemar_and_bootstrap_exact(self):
         a = [1, 1, 1, 0, 1, 0]

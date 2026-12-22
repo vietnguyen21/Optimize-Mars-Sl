@@ -1,4 +1,7 @@
-"""Evaluate V1 (reusing majority_vote_v1), first candidate, and cal-A-only System-1 / V0 baselines."""
+"""Evaluate V1 (reusing majority_vote_v1), first candidate, and cal-A-only System-1 / V0 baselines.
+
+--split bird_dev runs only from the S5.4 cell of notebooks/05_end_to_end_evaluation.ipynb, with --split-file
+test.jsonl and --train-data; V0/V1 only, never System-1."""
 
 import argparse
 import hashlib
@@ -68,6 +71,9 @@ def _parse_int_id(val: Any, field_name: str, context: str) -> int:
 
 def load_split_map(split_file: str, split_name: str) -> List[Tuple[str, str]]:
     """Build ordered (question_id, db_id) list from raw split JSONL using LF-only line indices."""
+    if split_name == "bird_dev":  # S5.4 gate, 1,534 rows, 11 DBs, ids test:<line> as in eval_generator_only.py
+        from scripts.generate_candidates import load_input
+        return [(r["question_id"], r["db_id"]) for r in load_input("bird_dev", split_file)]
     prefix = "retrieval_dev" if split_name == "cal_a" else "cal_b"
     rows = read_jsonl_lf(split_file)
     result: List[Tuple[str, str]] = []
@@ -467,11 +473,13 @@ def match_v0_predictions(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidates", required=True, help="Path to candidates_<split>.jsonl")
-    parser.add_argument("--split", required=True, choices=["cal_a", "cal_b"])
+    parser.add_argument("--split", required=True, choices=["cal_a", "cal_b", "bird_dev"])
     parser.add_argument("--db-dir", required=True, help="Directory containing SQLite databases")
     parser.add_argument("--out-dir", required=True, help="Output directory")
-    parser.add_argument("--total-questions", type=int, default=None, help="Denominator n (default 662 cal_a, 353 cal_b)")
-    parser.add_argument("--split-file", default=None, help="Optional raw split JSONL (retrieval_dev.jsonl / cal_b.jsonl)")
+    parser.add_argument("--total-questions", type=int, default=None, help="Denominator n (default 662 cal_a, 353 cal_b, 1534 bird_dev)")
+    parser.add_argument("--split-file", default=None, help="Raw split JSONL (retrieval_dev.jsonl / cal_b.jsonl, optional; test.jsonl, required for bird_dev)")
+    parser.add_argument("--train-data", nargs="+", default=None,
+                        help="Train JSONL path(s) for the overlap check (bird_dev only, required)")
     parser.add_argument("--system1-logits", default=None, help="cal-A only JSONL with question_id, sample_idx, raw_logit")
     parser.add_argument("--v0-predictions", default=None, help="Optional V0 greedy predictions.jsonl")
     parser.add_argument("--timeout-s", type=float, default=30.0)
@@ -482,8 +490,19 @@ def main() -> None:
 
     if args.split == "cal_b" and args.system1_logits is not None:
         raise ValueError("Refusing to evaluate System-1 on cal-B (M19 decision: cal-B is report-only for V0/V1).")
+    if (args.split == "bird_dev") != bool(args.train_data):
+        raise SystemExit("--train-data is required for --split bird_dev and only read there")
+    if args.split == "bird_dev":
+        if args.system1_logits is not None:
+            raise ValueError("Refusing to evaluate System-1 on bird_dev (the test split is V0/V1 only).")
+        if not args.split_file:
+            raise SystemExit("--split-file is required for --split bird_dev")
+        from scripts.eval_generator_only import check_train_eval_no_overlap
+        from scripts.generate_candidates import load_input
+        check_train_eval_no_overlap([Path(p) for p in args.train_data], load_input("bird_dev", args.split_file))
 
-    total_n = args.total_questions if args.total_questions is not None else (662 if args.split == "cal_a" else 353)
+    default_n = {"cal_a": 662, "cal_b": 353, "bird_dev": 1534}[args.split]
+    total_n = args.total_questions if args.total_questions is not None else default_n
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
 

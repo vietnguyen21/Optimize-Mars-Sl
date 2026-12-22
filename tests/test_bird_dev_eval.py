@@ -1,4 +1,8 @@
 """Offline CPU tests for cal-A, cal-B, BIRD-dev greedy K=1 path and NB05 S5.4 gate (no test.jsonl touched)."""
+import contextlib
+import functools
+import importlib.util
+import io
 import json
 import os
 import sqlite3
@@ -9,6 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from scripts import eval_validator_baselines as evb
+from scripts import generate_candidates as gc
 from scripts.colab.run_stage import DEFAULT_GENERATOR
 from scripts.eval_generator_only import (
     CAL_B_SIZE,
@@ -21,6 +27,7 @@ from scripts.eval_generator_only import (
     verified_bird_dev,
     verified_cal_b,
 )
+from src.common.schemas import SQLCandidate
 from src.evaluation.generator_only import CAL_A_SIZE, cal_a_300_indices, read_jsonl_lf
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -693,6 +700,213 @@ class TestBirdDevEval(unittest.TestCase):
             exec(cell4_src, scope)
             fake_e2e_mod.EvaluationHarness.assert_not_called()
             self.assertIn("e2e_eval", scope["summary"])
+
+    def test_nb05_s54_cell_v1_commands(self):
+        cell_src = _nb05_cell_source(NB05_S54_CELL_ID)
+        paths = SimpleNamespace(data_dir=Path("/tmp/data_default"), input=lambda key, default: default)
+        with tempfile.TemporaryDirectory() as tmp:
+            v1_dir, v0_run = Path(tmp) / "v1run", Path(tmp) / "v0run"
+            env = {
+                "RUN_S54_BIRD_DEV": "1", "RUN_S54_V1": "1", "S54_V1_RUN_DIR": str(v1_dir),
+                "S54_RUN_DIR": str(v0_run), "S54_BASELINE": "b4", "S54_SCHEMA_MODE": "sprime",
+                "SPRIME_FILE": "/tmp/s_prime_test.jsonl", "DATA_DIR": "/tmp/bird_data", "DB_DIR": "/tmp/bird_db",
+                "GENERATOR_CHECKPOINT": f"{gc.DRIVE_ROOT}/runs/m3/checkpoint-838",
+            }
+
+            def commands(**extra):
+                scope = {"os": os, "sys": sys, "Path": Path, "REPO_DIR": REPO_ROOT, "paths": paths,
+                         "SMOKE": False, "SEED": 42}
+                with patch.dict(os.environ, dict(env, **extra), clear=True), patch("subprocess.run") as run:
+                    exec(cell_src, scope)
+                for call in run.call_args_list:
+                    self.assertTrue(call.kwargs["check"])
+                    self.assertEqual(call.kwargs["env"]["NB05_S54_BIRD_DEV"], "1")
+                    self.assertEqual(call.kwargs["env"]["NB05_CELL_ID"], NB05_S54_CELL_ID)
+                return [call.args[0] for call in run.call_args_list]
+
+            def names(cmds):
+                return [Path(cmd[1]).name for cmd in cmds]
+
+            self.assertEqual(names(commands(RUN_S54_V1="")), ["eval_generator_only.py"], "V1 is off by default")
+            gen, vote = commands()
+            self.assertEqual(names([gen, vote]), ["generate_candidates.py", "eval_validator_baselines.py"])
+            for flag, value in (("--split", "bird_dev"), ("--checkpoint", "runs/m3/checkpoint-838"),
+                                ("--schema-mode", "sprime"), ("--sprime-file", "/tmp/s_prime_test.jsonl"),
+                                ("--input", str(Path("/tmp/bird_data/test.jsonl"))), ("--max-prompt-length", "2048"),
+                                ("--train-data", str(Path("/tmp/bird_data/train.jsonl")))):
+                self.assertEqual(gen[gen.index(flag) + 1], value)
+            for flag in ("--limit", "--ids-file", "--cpu-mode", "--k"):
+                self.assertNotIn(flag, gen)
+            self.assertEqual(vote[vote.index("--candidates") + 1], str(v1_dir / "candidates_bird_dev.jsonl"))
+            self.assertNotIn("--v0-predictions", vote)
+            self.assertNotIn("--system1-logits", vote)
+
+            # K=1 predictions are joined once they exist; a finished generation is not started again.
+            v0 = v0_run / "bird_dev" / "sprime" / "predictions.jsonl"
+            _write_jsonl(v0, [])
+            _write_jsonl(v1_dir / "summary_bird_dev.json", [])
+            (vote,) = commands()
+            self.assertEqual(vote[vote.index("--v0-predictions") + 1], str(v0))
+
+
+class FakeSampler:
+    """Stands in for CandidateGenerator: samples 0-3 = wrong, right, right, does not run."""
+    calls = []
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def generate(self, prompt_or_input, **kw):
+        idx = len(self.calls) % 4
+        self.calls.append((prompt_or_input, kw))
+        table = "alpha_tbl" if prompt_or_input.question == "eval q0" else "beta_tbl"
+        sql = ("SELECT 999", f"SELECT id FROM {table} WHERE id = 1", f"SELECT id FROM {table} WHERE id = 1", "SELECT")[idx]
+        return [SQLCandidate(candidate_id=0, sql=sql)]
+
+
+class TestBirdDevV1(unittest.TestCase):
+    """generate_candidates.py and eval_validator_baselines.py on a synthetic two-question bird_dev."""
+    GATE = {"NB05_S54_BIRD_DEV": "1", "NB05_CELL_ID": NB05_S54_CELL_ID}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.data, self.dbs, self.out = self.root / "data", self.root / "dbs", self.root / "run"
+        self.test_file, self.train = self.data / "test.jsonl", self.data / "train.jsonl"
+        self.sprime = self.root / "s_prime_test.jsonl"
+        for db in ("db_0", "db_1"):
+            _create_db(self.dbs / db / f"{db}.sqlite", tables=("alpha_tbl", "beta_tbl"))
+        _write_jsonl(self.train, [{"db_id": "db_train", "question": "train q", "SQL": "SELECT 1"}])
+        _write_jsonl(self.test_file, [
+            {"question_id": 70 + i, "db_id": f"db_{i}", "question": f"eval q{i}", "evidence": "",
+             "SQL": f"SELECT id FROM {table} WHERE id = 1 /* GOLD */"} for i, table in enumerate(("alpha_tbl", "beta_tbl"))])
+        _write_jsonl(self.sprime, [{"question_id": "test:1", "db_id": "db_1", "tables": ["beta_tbl"]},
+                                   {"question_id": "test:0", "db_id": "db_0", "tables": ["alpha_tbl"]}])
+        FakeSampler.calls = []
+        small = functools.partial(verified_bird_dev, expected_n=2, expected_dbs=2)
+        for target, new in (("scripts.eval_generator_only.verified_bird_dev", small),
+                            ("scripts.eval_generator_only.BIRD_DEV_NUM_DBS", 2),
+                            ("src.evaluation.candidate_generator.CandidateGenerator", FakeSampler),
+                            ("src.training.runtime.check_prompt_format", MagicMock()),
+                            ("src.training.runtime.load_causal_model", MagicMock(return_value=(None, None)))):
+            patcher = patch(target, new)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        if importlib.util.find_spec("torch") is None:
+            patcher = patch.dict(sys.modules, {"torch": MagicMock()})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def generate(self, *extra, train=True, env=None):
+        argv = ["--split", "bird_dev", "--input", str(self.test_file), "--checkpoint", "runs/m3/checkpoint-838",
+                "--schema-mode", "sprime", "--sprime-file", str(self.sprime), "--out-dir", str(self.out),
+                "--max-prompt-length", "2048", "--db-dir", str(self.dbs), "--device", "cpu", *extra]
+        argv += ["--train-data", str(self.train)] if train else []
+        with patch.dict(os.environ, self.GATE if env is None else env, clear=env is not None), \
+             contextlib.redirect_stdout(io.StringIO()):
+            return gc.main(argv)
+
+    def score(self, *extra, train=True, split_file=True, env=None):
+        argv = ["x", "--split", "bird_dev", "--candidates", str(self.out / "candidates_bird_dev.jsonl"),
+                "--db-dir", str(self.dbs), "--out-dir", str(self.out / "v1"), *extra]
+        argv += ["--train-data", str(self.train)] if train else []
+        argv += ["--split-file", str(self.test_file)] if split_file else []
+        with patch.dict(os.environ, self.GATE if env is None else env, clear=env is not None), \
+             patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+            evb.main()
+
+    def test_v1_joins_v0_and_never_sees_gold(self):
+        args = parse_args(["--run-dir", str(self.root / "v0"), "--baseline", "b0", "--split", "bird_dev",
+                           "--schema-mode", "full", "--data-dir", str(self.data), "--db-dir", str(self.dbs),
+                           "--train-data", str(self.train)])
+        with patch.dict(os.environ, self.GATE), contextlib.redirect_stdout(io.StringIO()):
+            run_eval_generator_only(args, expected_bird_dev_n=2, expected_bird_dev_dbs=2, generate_fn=lambda q, s, e: {
+                "sql": "SELECT 999", "tokens_in": 1, "tokens_out": 1, "overlength": False})
+        v0 = self.root / "v0" / "bird_dev" / "full" / "predictions.jsonl"
+
+        self.generate()
+        self.assertEqual(len(FakeSampler.calls), 8)
+        for inp, kw in FakeSampler.calls:
+            self.assertEqual(kw, {"num_candidates": 1})
+            self.assertNotIn("GOLD", repr(inp))
+            wanted, other = ("alpha", "beta") if inp.question == "eval q0" else ("beta", "alpha")
+            self.assertIn(f"CREATE TABLE {wanted}_tbl", inp.sub_schema.ddl_statements)
+            self.assertNotIn(f"CREATE TABLE {other}_tbl", inp.sub_schema.ddl_statements)
+        cands = read_jsonl_lf(self.out / "candidates_bird_dev.jsonl")
+        self.assertEqual([(c["question_id"], c["sample_idx"], c["seed"]) for c in cands],
+                         [(f"test:{i}", s, 42 + 1000 * i + s) for i in range(2) for s in range(4)])
+        self.assertEqual([c["exec_match"] for c in cands], [False, True, True, False] * 2)
+        self.assertEqual(list(self.out.glob("decision_*")), [])
+        with self.assertRaises(FileExistsError):
+            self.generate()
+
+        self.score("--v0-predictions", str(v0), "--total-questions", "2")
+        matched = read_jsonl_lf(self.out / "v1" / "v1_bird_dev_vs_v0.jsonl")
+        self.assertEqual([(m["question_id"], m["v1_ex"], m["v0_ex"]) for m in matched],
+                         [("test:0", True, False), ("test:1", True, False)])
+        summary = json.loads((self.out / "v1" / "bird_dev_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual((summary["n"], summary["v1_correct"], summary["first_candidate_correct"]), (2, 2, 0))
+        self.assertEqual(summary["comparisons"]["v1_vs_v0_bird_dev"]["n"], 2)
+        self.assertNotIn("system1_ex", summary)
+        with self.assertRaisesRegex(ValueError, "total_questions=1534"):
+            self.score()  # the default denominator is the full split
+
+    def test_refused_outside_nb05_s54(self):
+        _write_jsonl(self.out / "candidates_bird_dev.jsonl", [
+            {"question_id": "test:0", "db_id": "db_0", "split": "bird_dev", "sample_idx": 0, "sql": "SELECT 1",
+             "exec_match": False}])
+        before = sorted(self.out.iterdir())
+        for env in ({}, {"NB05_S54_BIRD_DEV": "1"}, {"NB05_CELL_ID": NB05_S54_CELL_ID},
+                    {"NB05_S54_BIRD_DEV": "1", "NB05_CELL_ID": "wrong-cell"}):
+            for call in (self.generate, functools.partial(self.score, "--total-questions", "2")):
+                with self.assertRaisesRegex(SystemExit, NB05_S54_CELL_ID):
+                    call(env=env)
+        self.assertEqual(FakeSampler.calls, [])
+        self.assertEqual(sorted(self.out.iterdir()), before)
+
+    def test_refused_arguments(self):
+        ids = self.root / "ids.txt"
+        ids.write_bytes(b"test:0\n")
+        for extra, message in ((["--limit", "1"], "--limit"), (["--limit", "0"], "--limit"),
+                               (["--ids-file", str(ids)], "--ids-file"), (["--cpu-mode"], "--cpu-mode")):
+            with self.subTest(extra=extra), self.assertRaisesRegex(SystemExit, f"{message}.*forbidden"):
+                self.generate(*extra)
+        for call in (self.generate, self.score):
+            with self.assertRaisesRegex(SystemExit, "--train-data is required"):
+                call(train=False)
+        with self.assertRaisesRegex(SystemExit, "--split-file is required"):
+            self.score(split_file=False)
+        with self.assertRaisesRegex(ValueError, "System-1 on bird_dev"):
+            self.score("--system1-logits", str(ids))
+        self.assertFalse(self.out.exists())
+
+    def test_overlap_and_sprime_checked_before_generation(self):
+        _write_jsonl(self.sprime, [{"question_id": "test:0", "db_id": "db_0", "tables": ["alpha_tbl"]}])
+        with self.assertRaisesRegex(ValueError, "missing 1 question_ids"):
+            self.generate()
+        _write_jsonl(self.train, [{"db_id": "db_0", "question": " EVAL  q0", "SQL": "SELECT 1"}])
+        for call in (self.generate, self.score):
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                call()
+        self.assertEqual(FakeSampler.calls, [])
+        self.assertFalse(self.out.exists())
+
+
+class TestBirdDevV1Size(unittest.TestCase):
+    def test_full_split_only(self):
+        rows = [{"question_id": 5000 + i, "db_id": f"db_{i % 11}", "question": f"q{i}", "SQL": "SELECT 1"} for i in range(1534)]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TestBirdDevV1.GATE):
+            path = Path(tmp) / "test.jsonl"
+            _write_jsonl(path, rows)
+            ids = [f"test:{i}" for i in range(1534)]
+            self.assertEqual([r["question_id"] for r in gc.load_input("bird_dev", path)], ids)
+            self.assertEqual(evb.load_split_map(str(path), "bird_dev"), [(q, r["db_id"]) for q, r in zip(ids, rows)])
+            for bad in (rows[:1533], [dict(r, db_id=f"db_{i % 10}") for i, r in enumerate(rows)]):
+                _write_jsonl(path, bad)
+                for load in (lambda: gc.load_input("bird_dev", path), lambda: evb.load_split_map(str(path), "bird_dev")):
+                    with self.assertRaisesRegex(ValueError, "for bird_dev"):
+                        load()
 
 
 if __name__ == "__main__":

@@ -20,6 +20,9 @@ Spec: members/m2/PHIEU_W2.md section 4 (30/11/2026) and QUC 30/11/2026. Nothing 
   python scripts/generate_candidates.py --split cal_b --input <tmp>/cal_b.jsonl --checkpoint fake \\
       --schema-mode full --k 4 --out-dir /content/cands_cpu --max-prompt-length 2048 --db-dir data/mini --cpu-mode
 
+BIRD-dev (--split bird_dev, ids test:<i>) runs only from the S5.4 cell of notebooks/05_end_to_end_evaluation.ipynb:
+all 1,534 questions, --train-data required, no --limit, --ids-file or --cpu-mode, and never a decision file.
+
 Rerunning the same command resumes from candidates_<split>.partial.jsonl. Finished files are never overwritten.
 """
 import argparse
@@ -48,7 +51,7 @@ SAMPLING = {"temperature": 0.7, "top_p": 0.9, "top_k": 50, "repetition_penalty":
 TIMEOUT_S = 30.0
 PROMPT_FORMAT = "v2"
 DRIVE_ROOT = "/content/drive/MyDrive/Text2SQL_Colab"
-SPLIT_FILE = {"train": "train", "cal_a": "retrieval_dev", "cal_b": "cal_b"}
+SPLIT_FILE = {"train": "train", "cal_a": "retrieval_dev", "cal_b": "cal_b", "bird_dev": "test"}
 CANDIDATE_FIELDS = ("question_id", "db_id", "split", "generator_checkpoint", "sample_idx", "sql",
                     "exec_ok", "exec_match", "seed")
 PARTIAL_FIELDS = ("question_id", "db_id", "split", "generator_checkpoint", "sample_idx", "sql", "seed")
@@ -90,11 +93,19 @@ def load_input(split: str, path, ids: Optional[List[str]] = None, limit: Optiona
 
     train  the Arctic-filtered file; its question_id must already be train:<i>.
     cal_a  retrieval_dev.jsonl, cal_b cal_b.jsonl: id = <stem>:<line> (generator_only.py:292).
+    bird_dev  test.jsonl, same id rule, whole file only, behind the NB05 S5.4 gate.
     ids    keep these question_ids, in this order (--ids-file); limit: the first N (--limit)."""
     if split not in SPLIT_FILE:
         raise ValueError(f"split must be one of {sorted(SPLIT_FILE)}")
     stem = SPLIT_FILE[split]
-    rows = read_jsonl_lf(path)
+    if split == "bird_dev":
+        from scripts.eval_generator_only import check_nb05_s54_gate, verified_bird_dev
+        check_nb05_s54_gate()
+        if ids is not None or limit is not None:
+            raise SystemExit("--limit and --ids-file are forbidden for --split bird_dev (no partial runs on test.jsonl)")
+        rows = verified_bird_dev(Path(path))[0]
+    else:
+        rows = read_jsonl_lf(path)
     if split == "train":
         if any("question_id" not in r for r in rows):
             raise ValueError(f"{path}: train rows must carry question_id train:<i> (Arctic-filtered file)")
@@ -416,6 +427,8 @@ def build_decision(candidates_path, input_path, schema_fn, out_path) -> dict:
     if len(splits) != 1:
         raise ValueError(f"{candidates_path}: mixed splits {sorted(splits)}")
     split = splits.pop()
+    if split == "bird_dev":
+        raise ValueError("decision files are never built from bird_dev (System-1 does not see the test split)")
     gold_error_path = Path(candidates_path).parent / _names(split)["gold_error"]
     if not gold_error_path.exists():
         raise FileNotFoundError(f"{gold_error_path} is missing: the candidates run did not finish")
@@ -485,7 +498,7 @@ class CpuModeGenerator:
 def main(argv=None) -> dict:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--split", required=True, choices=sorted(SPLIT_FILE))
-    p.add_argument("--input", required=True, help="train_filtered.jsonl, retrieval_dev.jsonl or cal_b.jsonl")
+    p.add_argument("--input", required=True, help="train_filtered.jsonl, retrieval_dev.jsonl, cal_b.jsonl or test.jsonl")
     p.add_argument("--checkpoint", required=True,
                    help="runs/<run_id>/train/sft_jepa_3b/checkpoint-<N>, relative to MyDrive/Text2SQL_Colab/")
     p.add_argument("--schema-mode", required=True, choices=["full", "sprime"])
@@ -495,6 +508,7 @@ def main(argv=None) -> dict:
     p.add_argument("--max-prompt-length", type=int, required=True)
     p.add_argument("--ids-file", help="one question_id per line, in this order")
     p.add_argument("--limit", type=int, help="first N ids; written to <out-dir>/limit_<N>/")
+    p.add_argument("--train-data", nargs="+", help="train JSONL path(s) for the overlap check (bird_dev only, required)")
     p.add_argument("--db-dir", default="/content/bird_db")
     p.add_argument("--device", help="default cuda:0 if available, else cpu")
     p.add_argument("--cpu-mode", action="store_true", help="fake generator, no model; check numbers only")
@@ -506,10 +520,21 @@ def main(argv=None) -> dict:
     if Path(a.checkpoint).is_absolute():
         raise SystemExit("--checkpoint is relative to MyDrive/Text2SQL_Colab/ (CHECKPOINTS column 'checkpoint path')")
 
+    if a.split == "bird_dev" and a.cpu_mode:
+        raise SystemExit("--cpu-mode is forbidden for --split bird_dev (no check runs on test.jsonl)")
+    if (a.split == "bird_dev") != bool(a.train_data):
+        raise SystemExit("--train-data is required for --split bird_dev and only read there")
+
     from scripts.colab.run_stage import LOCAL_DB_DIR, code_provenance, ensure_databases
     from src.evaluation.generator_only import full_schema, load_sprime, make_sprime_schema_fn
     ids = read_ids_file(a.ids_file) if a.ids_file else None
     rows = load_input(a.split, a.input, ids, a.limit)
+    if a.split == "bird_dev":  # same checks as the K=1 run, before anything is written
+        from scripts.eval_generator_only import (BIRD_DEV_NUM_DBS, check_sprime_coverage,
+                                                 check_train_eval_no_overlap, load_sprime_entries)
+        check_train_eval_no_overlap([Path(t) for t in a.train_data], rows)
+        if a.schema_mode == "sprime":
+            check_sprime_coverage(load_sprime_entries(a.sprime_file), rows, expected_dbs=BIRD_DEV_NUM_DBS)
 
     out_dir = Path(a.out_dir)
     if a.cpu_mode:

@@ -2,6 +2,7 @@
 
   python -m unittest -v tests.test_generate_candidates
 """
+import hashlib
 import json
 import random
 import tempfile
@@ -250,6 +251,26 @@ class GenerateTest(Base):
         self.assertFalse((self.out / "candidates_cal_b.jsonl").exists(), "no false labels written")
 
 
+    def test_train_cal_a_cal_b_files_unchanged(self):
+        """sha256 of the files written at d2c46ee, before bird_dev was added (T78)."""
+        for split, stem, sha in (
+            ("train", "train", "a7da8f4dc9be12108d6b16386c348255d9ff73081372bf90dc5d6d721de68aad"),
+            ("cal_a", "retrieval_dev", "9e30396af5a7a3d066553e64e4cbbfcca6c37ee5ff1ae280b93fb66b2b702cc2"),
+            ("cal_b", "cal_b", "e937ee891c7f1c8eec0bd4eedb72c9010af1ca09a319f0af618cb710fa3fe5e1"),
+        ):
+            with self.subTest(split=split):
+                path = self.dir / f"{stem}.jsonl"
+                write_jsonl(path, [dict(r, question_id=f"train:{i}") for i, r in enumerate(MINI_ROWS[:3])])
+                self.events.clear()
+                gc.generate_candidates(gc.load_input(split, path), split, FakeGenerator(self.events, self.plan4),
+                                       schema_fn, str(self.dir / split), dict(META), seed_fn=self.seed_fn)
+                gc.build_decision(self.dir / split / f"candidates_{split}.jsonl", path, schema_fn,
+                                  self.dir / split / f"decision_{split}.jsonl")
+                blob = b"".join((self.dir / split / f"{kind}_{split}.jsonl").read_bytes()
+                                for kind in ("candidates", "decision", "gold_error", "too_long"))
+                self.assertEqual(hashlib.sha256(blob).hexdigest(), sha)
+
+
 class DecisionTest(Base):
     def make_candidates(self, plan, rows=None):
         self.run_gen(rows, plan=plan)
@@ -275,6 +296,14 @@ class DecisionTest(Base):
         self.assertEqual((counts["n_duplicate_dropped"], counts["n_empty_sql_dropped"], counts["n_gold_error_dropped"]),
                          (2, 2, 1))
         self.assertEqual((counts["n_label_1"], counts["n_label_0"]), (2, 2))
+
+    def test_no_decision_for_bird_dev(self):
+        cand = {"question_id": "test:0", "db_id": "financial_mini", "split": "bird_dev", "generator_checkpoint": "c",
+                "sample_idx": 0, "sql": "SELECT 1", "exec_ok": True, "exec_match": True, "seed": 42}
+        write_jsonl(self.dir / "candidates_bird_dev.jsonl", [cand, dict(cand, sample_idx=1, sql=WRONG, exec_match=False)])
+        with self.assertRaisesRegex(ValueError, "never built from bird_dev"):
+            gc.build_decision(self.dir / "candidates_bird_dev.jsonl", self.cal_b, schema_fn, self.dir / "decision.jsonl")
+        self.assertFalse((self.dir / "decision.jsonl").exists())
 
     def test_one_label_only_stops(self):
         cands = self.make_candidates(lambda q, idx: WRONG)
