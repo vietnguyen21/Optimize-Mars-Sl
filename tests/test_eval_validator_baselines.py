@@ -1,6 +1,9 @@
 """CPU unit tests for scripts/eval_validator_baselines.py (QA-T62-06, QA-T62-07, U6/U8)."""
 
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -234,6 +237,192 @@ class TestEvalValidatorBaselines(unittest.TestCase):
         p.write_bytes(b'{"a":1}\n\n{"a":2}\n')
         with self.assertRaisesRegex(ValueError, "Blank middle line"):
             evb.read_jsonl_lf(str(p))
+
+
+NEEDS_RESOURCE = unittest.skipIf(importlib.util.find_spec("resource") is None, "src.evaluation needs resource (Unix)")
+
+
+class TestV0F(unittest.TestCase):
+    """V0 with execution fallback (T79): synthetic rows only."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        conn = sqlite3.connect(str(self.root / "db1.sqlite"))
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v INTEGER);")
+        conn.execute("INSERT INTO items VALUES (1, 42);")
+        conn.commit()
+        conn.close()
+
+    @staticmethod
+    def v0(i, exec_ok=True, ex=False, **extra):
+        return dict({"question_id": f"cal_b:{i}", "db_id": "db1", "pred_sql": "SELECT v FROM items",
+                     "exec_ok": exec_ok, "ex": ex, "n_calls": 1}, **extra)
+
+    @staticmethod
+    def v1(i, ex=False, sample_idx=0, present=True):
+        return {"question_id": f"cal_b:{i}", "db_id": "db1", "sample_idx": sample_idx, "ex": ex, "present": present}
+
+    def test_only_triggered_questions_take_v1(self):
+        v0 = [self.v0(0, ex=True), self.v0(1), self.v0(2, exec_ok=False), self.v0(3, exec_ok=False),
+              self.v0(4, exec_ok=False)]
+        v1 = [self.v1(0), self.v1(1, ex=True), self.v1(2, ex=True, sample_idx=3), self.v1(3),
+              self.v1(4, sample_idx=None)]  # 4: every V1 candidate failed
+        rows, uncovered = evb.score_v0f(v1, v0, 5)
+        self.assertEqual([r["triggered"] for r in rows], [False, False, True, True, True])
+        self.assertEqual([r["v0f_ex"] for r in rows], [True, False, True, False, False])
+        self.assertEqual(uncovered, [])
+        self.assertEqual(rows[2], {"question_id": "cal_b:2", "db_id": "db1", "triggered": True, "v0_ex": False,
+                                   "v1_ex": True, "v0f_ex": True, "v1_sample_idx": 3})
+        s = evb.summarize_v0f(rows, uncovered)
+        self.assertEqual((s["n"], s["v0f_correct"], s["n_triggered"], s["n_rescued"]), (5, 2, 3, 1))
+        self.assertAlmostEqual(s["v0f_ex"], 0.4)
+        self.assertAlmostEqual(s["rescued_per_triggered"], 1 / 3)
+        self.assertAlmostEqual(s["rescued_per_n"], 0.2)
+        self.assertAlmostEqual(s["generations_per_question_nominal"], 1 + 4 * 3 / 5)
+        self.assertEqual(s["rescued_per_triggered_ci95_exact"], evb.clopper_pearson(1, 3))
+        self.assertEqual(s["rescued_per_n_ci95_exact"], evb.clopper_pearson(1, 5))
+
+    @NEEDS_RESOURCE
+    def test_trigger_from_stored_v0_execution(self):
+        from src.evaluation.metrics import execute_query_safely
+        endless = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT COUNT(*) FROM r"
+        for sql, triggered in (("SELECT v FROM items", False), ("SELECT v FROM items WHERE 1 = 0", False),
+                               ("SELECT nope FROM items", True), (endless, True), ("", True), ("  ", True)):
+            with self.subTest(sql=sql):
+                ok, _ = execute_query_safely(sql, str(self.root / "db1.sqlite"), 0.2)
+                (row,), _ = evb.score_v0f([self.v1(0)], [self.v0(0, exec_ok=ok, pred_sql=sql)], 1)
+                self.assertEqual(row["triggered"], triggered)
+
+    def test_refused_inputs(self):
+        v0, v1 = [self.v0(0), self.v0(1, exec_ok=False)], [self.v1(0), self.v1(1)]
+        no_flag = self.v0(1)
+        del no_flag["exec_ok"]
+        for name, bad_v0, bad_v1, n, message in (
+            ("audit", [v0[0], self.v0(1, exec_ok=False, ex=True)], v1, 2, "AUDIT STOP"),
+            ("missing", v0[:1], v1, 2, "missing 1 question_ids"),
+            ("duplicate", [v0[0], v0[0]], v1, 2, "duplicate question_id"),
+            ("duplicate V1", v0, v1 + v1[:1], 2, "duplicate question_id"),
+            ("extra", v0 + [self.v0(2)], v1, 2, "not found"),
+            ("db_id", [v0[0], dict(v0[1], db_id="other")], v1, 2, "db_id mismatch"),
+            ("no exec_ok", [v0[0], no_flag], v1, 2, "exec_ok must be"),
+            ("exec_ok text", [v0[0], self.v0(1, exec_ok="false")], v1, 2, "exec_ok must be"),
+            ("exec_ok int", [v0[0], self.v0(1, exec_ok=0)], v1, 2, "exec_ok must be"),
+            ("n", v0, v1, 3, "exactly 3 questions, got 2"),
+            ("triggered without V1", v0, [v1[0], self.v1(1, sample_idx=None, present=False)], 2, "no candidates"),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                evb.score_v0f(bad_v1, bad_v0, n)
+        self.assertEqual(evb.V0F_EXPECTED_N, {"cal_a": 300, "cal_b": 353, "bird_dev": 1534})
+
+    def test_over_length_and_incomplete_v1(self):
+        absent = [self.v1(0, sample_idx=None, present=False), self.v1(1, sample_idx=None, present=False)]
+        rows, uncovered = evb.score_v0f(absent[:1], [self.v0(0, exec_ok=False, n_calls=0)], 1)
+        self.assertEqual((rows[0]["v0f_ex"], rows[0]["v1_ex"], uncovered), (False, False, []))
+        for n_calls in (None, 1, False, "0"):
+            with self.subTest(n_calls=n_calls), self.assertRaisesRegex(ValueError, "no candidates"):
+                evb.score_v0f(absent[:1], [self.v0(0, exec_ok=False, n_calls=n_calls)], 1)
+        rows, uncovered = evb.score_v0f(absent, [self.v0(0, exec_ok=False, n_calls=0), self.v0(1, ex=True)], 2)
+        self.assertEqual((rows[1]["v0f_ex"], rows[1]["v1_ex"], uncovered), (True, None, ["cal_b:1"]))
+
+    def test_clopper_pearson_reference_values(self):
+        # scipy 1.15.3: binomtest(k, n).proportion_ci(method="exact")
+        for k, n, low, high in ((0, 10, 0.0, 0.3084971078187608), (10, 10, 0.6915028921812392, 1.0),
+                                (5, 10, 0.18708602844739855, 0.8129139715526015),
+                                (1, 3, 0.008403758659612687, 0.9057006759497539),
+                                (7, 300, 0.009431502061794796, 0.04748256502975444),
+                                (40, 1534, 0.01869267453768926, 0.03533961580104462)):
+            with self.subTest(k=k, n=n):
+                got = evb.clopper_pearson(k, n)
+                self.assertAlmostEqual(got[0], low, places=9)
+                self.assertAlmostEqual(got[1], high, places=9)
+        self.assertIsNone(evb.clopper_pearson(0, 0))
+        with self.assertRaises(ValueError):
+            evb.clopper_pearson(2, 1)
+
+    def test_count_executor_sensitive_sql(self):
+        self.assertEqual(
+            evb.count_executor_sensitive_sql([
+                "SELECT ';' FROM items -- PRAGMA; x", "SELECT v FROM items;", "", "PRAGMA table_info(items)",
+                "SELECT * FROM pragma_table_info('items')", "-- only", "/* open", ";", "; ;", "SELECT 1; SELECT 2",
+                "BEGIN", "/* c */ begin;", "SAVEPOINT x", "WITH a AS (SELECT 1) SELECT * FROM a", "(SELECT 1)"]),
+            {"pragma": 2, "comment_only": 2, "only_semicolons": 2, "multiple_statements": 1, "begin": 2,
+             "other_non_query": 1, "n_sql": 15})
+
+    def run_main(self, split, stem, n_split, v0, cand_ids, *extra, expected_n=None):
+        paths = [self.root / f"{name}.jsonl" for name in (stem, "cands", "v0")]
+        evb.write_jsonl_lf(paths[0], [{"db_id": "db1"}] * n_split)
+        evb.write_jsonl_lf(paths[1], [
+            {"question_id": q, "db_id": "db1", "split": split, "sample_idx": s, "sql": sql, "exec_match": s > 0}
+            for q in cand_ids for s, sql in enumerate(("SELECT 0", "SELECT v FROM items", "SELECT v FROM items"))])
+        evb.write_jsonl_lf(paths[2], v0)
+        out = self.root / "out"
+        argv = ["x", "--candidates", str(paths[1]), "--split", split, "--db-dir", str(self.root), "--out-dir",
+                str(out), "--split-file", str(paths[0]), "--total-questions", str(n_split),
+                "--v0-predictions", str(paths[2]), "--n-resamples", "100", *extra]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
+             mock.patch.dict(evb.V0F_EXPECTED_N, {split: expected_n} if expected_n else {}):
+            evb.main()
+        return out, json.loads((out / f"{split}_summary.json").read_text(encoding="utf-8"))
+
+    def test_cli_complete_v1(self):
+        v0 = [self.v0(0), self.v0(1, exec_ok=False, pred_sql="BEGIN"), self.v0(2, ex=True),
+              self.v0(3, exec_ok=False, pred_sql="", n_calls=0)]
+        out, s = self.run_main("cal_b", "cal_b", 4, v0, [f"cal_b:{i}" for i in range(3)], "--v0f", expected_n=4)
+        f = s["v0f"]
+        self.assertEqual((f["v0f_correct"], f["n_triggered"], f["n_rescued"], f["v1_comparisons_skipped"]), (2, 2, 1, None))
+        self.assertEqual((f["v0_predictions_sha256"], f["candidates_sha256"]),
+                         tuple(evb.sha256_file(str(self.root / name)) for name in ("v0.jsonl", "cands.jsonl")))
+        self.assertIn("non-negative by construction", f["v0f_vs_v0"])
+        self.assertEqual(f["executor_sensitive_sql"]["v0_pred_sql"]["begin"], 1)
+        self.assertEqual(f["executor_sensitive_sql"]["v1_candidates"]["n_sql"], 9)
+        self.assertEqual(set(s["comparisons"]), {"v1_vs_v0_cal_b", "v1_vs_v0f_cal_b"})
+        c = s["comparisons"]["v1_vs_v0f_cal_b"]
+        self.assertEqual((c["n"], c["a_correct"], c["b_correct"]), (4, 3, 2))
+        self.assertEqual([r["v0f_ex"] for r in evb.read_jsonl_lf(str(out / "v0f_cal_b.jsonl"))], [False, True, True, False])
+
+    def test_cli_incomplete_v1_reports_no_v1_ex(self):
+        v0 = [self.v0(0, ex=True), self.v0(1, exec_ok=False)]
+        out, s = self.run_main("cal_b", "cal_b", 2, v0, ["cal_b:1"], "--v0f", expected_n=2)
+        self.assertEqual((s["v0f"]["v0f_correct"], s["v0_correct"]), (2, 1))
+        self.assertIn("no candidates for 1 of 2", s["v0f"]["v1_comparisons_skipped"])
+        self.assertEqual(s["comparisons"], {})
+        for key in ("v1_ex", "v1_correct", "first_candidate_ex", "first_candidate_correct", "v0_matched_v1_ex",
+                    "v0_matched_v1_correct"):
+            self.assertIsNone(s[key], key)
+        self.assertFalse((out / "v1_cal_b_vs_v0.jsonl").exists())
+        self.assertEqual([r["question_id"] for r in evb.read_jsonl_lf(str(out / "v1_cal_b_predictions.jsonl"))], ["cal_b:1"])
+
+    def test_cli_zero_triggered_and_empty_candidates(self):
+        _, s = self.run_main("cal_b", "cal_b", 2, [self.v0(0, ex=True), self.v0(1)], [], "--v0f", expected_n=2)
+        f = s["v0f"]
+        self.assertEqual((f["v0f_correct"], f["n_triggered"], f["generations_per_question_nominal"]), (1, 0, 1))
+        self.assertIsNone(f["rescued_per_triggered"])
+        self.assertIsNone(f["rescued_per_triggered_ci95_exact"])
+
+    def test_cli_refusals_write_no_scores(self):
+        with self.assertRaisesRegex(ValueError, "exactly 353 questions, got 1"):
+            self.run_main("cal_b", "cal_b", 1, [self.v0(0)], ["cal_b:0"], "--v0f")
+        self.assertEqual(list((self.root / "out").iterdir()), [])
+        for argv in (["--v0-predictions", "v0"], ["--split-file", "s"]):
+            with mock.patch.object(sys, "argv", ["x", "--split", "cal_b", "--candidates", "c", "--db-dir", "d",
+                                                 "--out-dir", str(self.root / "out"), "--v0f", *argv]):
+                with self.assertRaisesRegex(SystemExit, "--v0f requires"):
+                    evb.main()
+
+    @NEEDS_RESOURCE
+    def test_cli_cal_a_uses_the_fixed_300(self):
+        from src.evaluation.generator_only import cal_a_300_indices
+        ids = [f"retrieval_dev:{i}" for i in cal_a_300_indices()]
+        v0 = [dict(self.v0(0), question_id=q, exec_ok=k > 1) for k, q in enumerate(ids)]
+        out, s = self.run_main("cal_a", "retrieval_dev", 662, v0, ids, "--v0f")
+        self.assertEqual((s["v0f"]["n"], s["v0f"]["n_triggered"], s["v0f"]["n_rescued"]), (300, 2, 2))
+        self.assertIn("v1_vs_v0f_cal_a300", s["comparisons"])
+        self.assertEqual(len(evb.read_jsonl_lf(str(out / "v0f_cal_a300.jsonl"))), 300)
+        other = next(f"retrieval_dev:{i}" for i in range(662) if f"retrieval_dev:{i}" not in ids)
+        with self.assertRaisesRegex(ValueError, "not found"):
+            self.run_main("cal_a", "retrieval_dev", 662, [dict(v0[0], question_id=other)] + v0[1:], ids, "--v0f")
 
 
 if __name__ == "__main__":

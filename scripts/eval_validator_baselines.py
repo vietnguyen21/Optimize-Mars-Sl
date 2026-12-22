@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -20,6 +21,9 @@ if REPO_ROOT not in sys.path:
 
 from src.training.runtime import resolve_db
 from src.validation.majority_vote import majority_vote_v1, select_v0, select_v2
+
+V0F_EXPECTED_N = {"cal_a": 300, "cal_b": 353, "bird_dev": 1534}  # questions of one frozen V0 predictions.jsonl
+V0F_K = 4  # nominal samples per triggered question
 
 
 def read_jsonl_lf(path: str) -> List[Dict[str, Any]]:
@@ -470,6 +474,136 @@ def match_v0_predictions(
     return matched
 
 
+def v0f_triggers(
+    question_rows: Sequence[Dict[str, Any]],
+    v0_records: Sequence[Dict[str, Any]],
+    expected_n: int,
+) -> List[Dict[str, Any]]:
+    """match_v0_predictions on exactly question_rows, plus triggered = the stored V0 exec_ok is False.
+    The SQL is never executed again. Also used by generate_candidates.py --triggered-by."""
+    matched = match_v0_predictions(question_rows, v0_records)
+    wanted = {r["question_id"] for r in question_rows}
+    if len(wanted) != len(question_rows):
+        raise ValueError("duplicate question_id in the V0-F question set")
+    if len(matched) != len(wanted):
+        raise ValueError(f"v0_predictions is missing {len(wanted) - len(matched)} question_ids: "
+                         f"{sorted(wanted - {m['question_id'] for m in matched})[:3]}")
+    if len(matched) != expected_n:
+        raise ValueError(f"V0-F needs exactly {expected_n} questions, got {len(matched)}")
+    for m, row in zip(matched, v0_records):
+        if not isinstance(row.get("exec_ok"), bool):
+            raise ValueError(f"{m['question_id']}: V0 exec_ok must be true or false, got {row.get('exec_ok')!r}")
+        m["triggered"] = not row["exec_ok"]
+        if m["triggered"] and m["v0_ex"]:
+            raise ValueError(f"AUDIT STOP: {m['question_id']} has V0 exec_ok=False but ex=True")
+    return matched
+
+
+def score_v0f(
+    v1_rows: Sequence[Dict[str, Any]],
+    v0_records: Sequence[Dict[str, Any]],
+    expected_n: int,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """V0-F (M22): V0 with execution fallback. Untriggered keeps V0 ex; triggered takes V1 ex (no winner = wrong).
+
+    v1_rows: exactly the V0 questions, present=False where V1 has no candidates.
+    Returns (per-question rows, question_ids V1 did not cover). V1 without candidates counts as wrong
+    only for an over-length prompt (V0 n_calls 0); otherwise v1_ex is None."""
+    present = {r["question_id"]: r["present"] for r in v1_rows}
+    out: List[Dict[str, Any]] = []
+    uncovered: List[str] = []
+    for m, row in zip(v0f_triggers(v1_rows, v0_records, expected_n), v0_records):
+        qid = m["question_id"]
+        n_calls = row.get("n_calls")
+        v1_ex: Optional[bool] = m["v1_ex"]
+        if not present[qid] and not (type(n_calls) is int and n_calls == 0):
+            if m["triggered"]:
+                raise ValueError(f"{qid}: triggered, but V1 has no candidates and V0 n_calls is {n_calls!r}, not 0")
+            uncovered.append(qid)
+            v1_ex = None
+        out.append({
+            "question_id": qid,
+            "db_id": m["db_id"],
+            "triggered": m["triggered"],
+            "v0_ex": m["v0_ex"],
+            "v1_ex": v1_ex,
+            "v0f_ex": v1_ex if m["triggered"] else m["v0_ex"],
+            "v1_sample_idx": m["v1_sample_idx"],
+        })
+    return out, uncovered
+
+
+def clopper_pearson(k: int, n: int, alpha: float = 0.05) -> Optional[List[float]]:
+    """Exact two-sided binomial CI by bisection on the binomial tail; None when n = 0."""
+    if not 0 <= k <= n:
+        raise ValueError(f"need 0 <= k <= n, got k={k}, n={n}")
+    if n == 0:
+        return None
+
+    def lower(x: int) -> float:  # the p with P(X >= x | n, p) = alpha / 2
+        if x == 0:
+            return 0.0
+        log_comb = [math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1) for i in range(x, n + 1)]
+        lo, hi = 0.0, 1.0
+        for _ in range(60):
+            p = (lo + hi) / 2
+            tail = math.fsum(math.exp(c + i * math.log(p) + (n - i) * math.log1p(-p))
+                             for i, c in enumerate(log_comb, x))
+            lo, hi = (p, hi) if tail < alpha / 2 else (lo, p)
+        return (lo + hi) / 2
+
+    return [lower(k), 1.0 - lower(n - k)]
+
+
+_SQL_COMMENT_OR_QUOTED = re.compile(
+    r"""(--[^\n]*|/\*.*?(?:\*/|\Z))|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]""", re.DOTALL)
+
+
+def count_executor_sensitive_sql(sqls: Sequence[str]) -> Dict[str, int]:
+    """Count, by text only, SQL on which execute_query_safely (stored exec_ok and ex) and
+    execute_readonly_sqlite (V1 vote) can differ: the vote denies PRAGMA and accepts a statement without a
+    result set as a valid empty result. Categories can overlap."""
+    counts = dict.fromkeys(("pragma", "comment_only", "only_semicolons", "multiple_statements", "begin",
+                            "other_non_query"), 0)
+    for sql in sqls:
+        if not sql.strip():  # an error in both executors
+            continue
+        bare = _SQL_COMMENT_OR_QUOTED.sub(lambda m: " " if m.group(1) else " x ", sql).strip()
+        first = re.match(r"[\s;(]*(\w*)", bare).group(1).upper()
+        counts["pragma"] += bool(re.search(r"\bpragma(_\w+)?\b", bare, re.IGNORECASE))
+        counts["comment_only"] += not bare
+        counts["only_semicolons"] += bool(bare) and not bare.strip("; \t\r\n")
+        counts["multiple_statements"] += bool(re.search(r"[^\s;][^;]*;\s*\S", bare))
+        counts["begin"] += first == "BEGIN"
+        counts["other_non_query"] += first not in ("", "SELECT", "WITH", "VALUES", "EXPLAIN", "PRAGMA", "BEGIN")
+    return dict(counts, n_sql=len(sqls))
+
+
+def summarize_v0f(rows: Sequence[Dict[str, Any]], uncovered: Sequence[str]) -> Dict[str, Any]:
+    n = len(rows)
+    n_triggered = sum(r["triggered"] for r in rows)
+    n_correct = sum(r["v0f_ex"] for r in rows)
+    n_rescued = sum(r["triggered"] and r["v0f_ex"] for r in rows)
+    return {
+        "n": n,
+        "v0f_correct": n_correct,
+        "v0f_ex": n_correct / n,
+        "n_triggered": n_triggered,
+        "trigger_rate": n_triggered / n,
+        "n_rescued": n_rescued,
+        "rescued_per_triggered": n_rescued / n_triggered if n_triggered else None,
+        "rescued_per_triggered_ci95_exact": clopper_pearson(n_rescued, n_triggered),
+        "rescued_per_n": n_rescued / n,
+        "rescued_per_n_ci95_exact": clopper_pearson(n_rescued, n),
+        "generations_per_question_nominal": 1 + V0F_K * n_triggered / n,
+        "v0f_vs_v0": "V0-F minus V0 is non-negative by construction: only questions whose V0 SQL failed "
+                     "to execute (all wrong under V0) can change.",
+        "v1_comparisons_skipped": (
+            f"V1 has no candidates for {len(uncovered)} of {n} V0 questions with n_calls > 0 "
+            f"(first: {list(uncovered[:3])}); V1 EX is not reported" if uncovered else None),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidates", required=True, help="Path to candidates_<split>.jsonl")
@@ -482,6 +616,8 @@ def main() -> None:
                         help="Train JSONL path(s) for the overlap check (bird_dev only, required)")
     parser.add_argument("--system1-logits", default=None, help="cal-A only JSONL with question_id, sample_idx, raw_logit")
     parser.add_argument("--v0-predictions", default=None, help="Optional V0 greedy predictions.jsonl")
+    parser.add_argument("--v0f", action="store_true",
+                        help="Also score V0-F, V0 with execution fallback (needs --v0-predictions and --split-file)")
     parser.add_argument("--timeout-s", type=float, default=30.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-resamples", type=int, default=10000)
@@ -501,13 +637,17 @@ def main() -> None:
         from scripts.generate_candidates import load_input
         check_train_eval_no_overlap([Path(p) for p in args.train_data], load_input("bird_dev", args.split_file))
 
+    if args.v0f and not (args.v0_predictions and args.split_file):
+        raise SystemExit("--v0f requires --v0-predictions and --split-file")
+
     default_n = {"cal_a": 662, "cal_b": 353, "bird_dev": 1534}[args.split]
     total_n = args.total_questions if args.total_questions is not None else default_n
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     cand_rows = read_jsonl_lf(args.candidates)
-    grouped = validate_and_group_candidates(cand_rows, expected_split=args.split)
+    # Under --v0f an empty file is valid: nothing triggered, or only over-length prompts.
+    grouped = {} if args.v0f and not cand_rows else validate_and_group_candidates(cand_rows, expected_split=args.split)
     split_map = load_split_map(args.split_file, args.split) if args.split_file else None
     question_order, n_total, n_present = resolve_question_order(grouped, total_n, split_map=split_map)
 
@@ -517,8 +657,18 @@ def main() -> None:
         grouped, question_order, args.db_dir, total_questions=n_total,
         timeout_s=args.timeout_s, progress_every=args.progress_every,
     )
-    write_jsonl_lf(out / f"v1_{args.split}_predictions.jsonl", v1_rows)
-    write_jsonl_lf(out / f"first_candidate_{args.split}_predictions.jsonl", first_rows)
+    v0f_rows, uncovered = [], []
+    if args.v0f:  # before any file is written: a failed check leaves no numbers behind
+        v0f_scope = v1_rows
+        if args.split == "cal_a":  # V0 ran on the fixed 300 of the 662
+            from src.evaluation.generator_only import cal_a_300_indices
+            cal_a300 = {f"retrieval_dev:{i}" for i in cal_a_300_indices()}
+            v0f_scope = [r for r in v1_rows if r["question_id"] in cal_a300]
+        v0f_rows, uncovered = score_v0f(v0f_scope, read_jsonl_lf(args.v0_predictions), V0F_EXPECTED_N[args.split])
+    # With partial V1 coverage a missing question is not a wrong V1 answer, so it gets no row.
+    write_jsonl_lf(out / f"v1_{args.split}_predictions.jsonl", [r for r in v1_rows if r["present"] or not uncovered])
+    write_jsonl_lf(out / f"first_candidate_{args.split}_predictions.jsonl",
+                   [r for r in first_rows if r["present"] or not uncovered])
 
     v1_vec = [1 if r["ex"] else 0 for r in v1_rows]
     first_vec = [1 if r["ex"] else 0 for r in first_rows]
@@ -562,7 +712,8 @@ def main() -> None:
         v0_records = read_jsonl_lf(args.v0_predictions)
         matched = match_v0_predictions(v1_rows, v0_records)
         label = "cal_a300" if (args.split == "cal_a" and len(matched) == 300) else args.split
-        write_jsonl_lf(out / f"v1_{label}_vs_v0.jsonl", matched)
+        if not uncovered:
+            write_jsonl_lf(out / f"v1_{label}_vs_v0.jsonl", matched)
         v1_m = [1 if r["v1_ex"] else 0 for r in matched]
         v0_m = [1 if r["v0_ex"] else 0 for r in matched]
         summary["v0_comparison_n"] = len(matched)
@@ -574,6 +725,29 @@ def main() -> None:
         summary["comparisons"][f"v1_vs_v0_{label}"] = paired_bootstrap_delta_ex(
             v1_m, v0_m, n_resamples=args.n_resamples, seed=args.seed
         )
+        if args.v0f:
+            write_jsonl_lf(out / f"v0f_{label}.jsonl", v0f_rows)
+            scored = {r["question_id"] for r in v0f_rows}
+            summary["v0f"] = dict(
+                summarize_v0f(v0f_rows, uncovered),
+                v0_predictions_sha256=summary["v0_predictions_sha256"],
+                candidates_sha256=summary["candidates_sha256"],
+                executor_sensitive_sql={
+                    "v0_pred_sql": count_executor_sensitive_sql([r["pred_sql"] for r in v0_records]),
+                    "v1_candidates": count_executor_sensitive_sql(
+                        [c["sql"] for c in cand_rows if c["question_id"] in scored]),
+                },
+            )
+            if uncovered:
+                summary["comparisons"] = {}
+                for key in ("v1_correct", "v1_ex", "first_candidate_correct", "first_candidate_ex",
+                            "v0_matched_v1_correct", "v0_matched_v1_ex"):
+                    summary[key] = None
+            else:
+                summary["comparisons"][f"v1_vs_v0f_{label}"] = paired_bootstrap_delta_ex(
+                    [int(r["v1_ex"]) for r in v0f_rows], [int(r["v0f_ex"]) for r in v0f_rows],
+                    n_resamples=args.n_resamples, seed=args.seed
+                )
     else:
         summary["k1_greedy_ex"] = None
 

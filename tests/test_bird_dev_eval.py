@@ -747,6 +747,24 @@ class TestBirdDevEval(unittest.TestCase):
             _write_jsonl(v1_dir / "summary_bird_dev.json", [])
             (vote,) = commands()
             self.assertEqual(vote[vote.index("--v0-predictions") + 1], str(v0))
+            self.assertNotIn("--v0f", vote, "V0-F is off by default")
+
+            # V0-F: triggered questions only, in its own folder, and never without the K=1 predictions.
+            for v1_flag in ("", "1"):
+                gen, vote = commands(RUN_S54_V0F="1", RUN_S54_V1=v1_flag)
+                self.assertEqual(names([gen, vote]), ["generate_candidates.py", "eval_validator_baselines.py"])
+                self.assertEqual(gen[gen.index("--triggered-by") + 1], str(v0))
+                self.assertEqual(gen[gen.index("--out-dir") + 1], str(v1_dir))
+                self.assertEqual(vote[vote.index("--candidates") + 1],
+                                 str(v1_dir / "triggered" / "candidates_bird_dev.jsonl"))
+                self.assertEqual(vote[vote.index("--out-dir") + 1], str(v1_dir / "triggered" / "v1"))
+                self.assertEqual(vote[vote.index("--v0-predictions") + 1], str(v0))
+                self.assertIn("--v0f", vote)
+            v0.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "RUN_S54_V0F needs"):
+                commands(RUN_S54_V0F="1")
+            (vote,) = commands()
+            self.assertNotIn("--triggered-by", vote)
 
 
 class FakeSampler:
@@ -851,6 +869,75 @@ class TestBirdDevV1(unittest.TestCase):
         self.assertNotIn("system1_ex", summary)
         with self.assertRaisesRegex(ValueError, "total_questions=1534"):
             self.score()  # the default denominator is the full split
+
+    def write_v0(self, *exec_ok, **extra):
+        path = self.root / "v0" / "predictions.jsonl"
+        _write_jsonl(path, [dict({"question_id": f"test:{i}", "db_id": f"db_{i}", "pred_sql": "SELECT", "exec_ok": ok,
+                                  "ex": ok, "n_calls": 1}, **extra) for i, ok in enumerate(exec_ok)])
+        return path
+
+    def test_v0f_subset_equals_the_full_run(self):
+        v0 = self.write_v0(True, False)
+        self.generate()
+        full = read_jsonl_lf(self.out / "candidates_bird_dev.jsonl")
+        self.assertNotIn("v0_predictions_sha256", json.loads((self.out / "meta_bird_dev.json").read_text("utf-8")))
+        FakeSampler.calls.clear()
+        self.generate("--triggered-by", str(v0))  # same --out-dir: goes to its own folder
+        self.assertEqual([inp.question for inp, _ in FakeSampler.calls], ["eval q1"] * 4)
+        for inp, kw in FakeSampler.calls:
+            self.assertEqual(kw, {"num_candidates": 1})
+            self.assertNotIn("GOLD", repr(inp))
+        sub = self.out / "triggered"
+        cands = read_jsonl_lf(sub / "candidates_bird_dev.jsonl")
+        self.assertEqual(cands, [c for c in full if c["question_id"] == "test:1"])
+        self.assertEqual([c["seed"] for c in cands], [1042, 1043, 1044, 1045])
+        meta = json.loads((sub / "meta_bird_dev.json").read_text("utf-8"))
+        self.assertEqual(meta["v0_predictions_sha256"], gc.sha256_file(v0))
+
+        self.out = sub
+        with patch.dict(evb.V0F_EXPECTED_N, {"bird_dev": 2}):
+            self.score("--v0-predictions", str(v0), "--v0f", "--total-questions", "2")
+        summary = json.loads((sub / "v1" / "bird_dev_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual((summary["v0f"]["v0f_correct"], summary["v0f"]["n_rescued"]), (2, 1))
+        self.assertEqual((summary["v1_ex"], summary["comparisons"]), (None, {}))
+        self.assertTrue(summary["v0f"]["v1_comparisons_skipped"])
+
+    def test_v0f_resume_needs_the_same_v0_file(self):
+        self.generate("--triggered-by", str(self.write_v0(True, False)))
+        for name in ("candidates_bird_dev.jsonl", "gold_error_bird_dev.jsonl", "summary_bird_dev.json"):
+            (self.out / "triggered" / name).unlink()  # as if stopped before scoring
+        with self.assertRaisesRegex(ValueError, "differs from this run"):
+            self.generate("--triggered-by", str(self.write_v0(True, False, latency_s=2.0)))
+        FakeSampler.calls.clear()
+        self.generate("--triggered-by", str(self.write_v0(True, False)))
+        self.assertEqual(FakeSampler.calls, [], "the same file resumes")
+
+    def test_v0f_generation_refusals(self):
+        ids = self.root / "ids.txt"
+        ids.write_bytes(b"test:0\n")
+        flag = ("--triggered-by", str(self.write_v0(True, False)))
+        for extra in (["--limit", "1"], ["--ids-file", str(ids)], ["--cpu-mode"]):
+            with self.subTest(extra=extra), self.assertRaisesRegex(SystemExit, "forbidden"):
+                self.generate(*flag, *extra)
+        with self.assertRaisesRegex(SystemExit, NB05_S54_CELL_ID):
+            self.generate(*flag, env={})
+        self.write_v0(True)
+        with self.assertRaisesRegex(ValueError, "missing 1 question_ids"):
+            self.generate(*flag)
+        self.write_v0(True, False, ex=True)
+        with self.assertRaisesRegex(ValueError, "AUDIT STOP"):
+            self.generate(*flag)
+        self.assertEqual(FakeSampler.calls, [])
+        self.assertFalse(self.out.exists())
+
+    def test_v0f_nothing_triggered(self):
+        v0 = self.write_v0(True, True)
+        self.assertEqual(self.generate("--triggered-by", str(v0))["n_candidates"], 0)
+        self.out = self.out / "triggered"
+        with patch.dict(evb.V0F_EXPECTED_N, {"bird_dev": 2}):
+            self.score("--v0-predictions", str(v0), "--v0f", "--total-questions", "2")
+        summary = json.loads((self.out / "v1" / "bird_dev_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual((summary["v0f"]["v0f_correct"], summary["v0f"]["n_triggered"]), (2, 0))
 
     def test_refused_outside_nb05_s54(self):
         _write_jsonl(self.out / "candidates_bird_dev.jsonl", [

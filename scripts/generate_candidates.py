@@ -134,6 +134,16 @@ def load_input(split: str, path, ids: Optional[List[str]] = None, limit: Optiona
     return rows
 
 
+def triggered_rows(rows: List[Dict], v0_path) -> List[Dict]:
+    """The rows V0-F regenerates, in input order: same trigger as the scorer, on a V0 file that holds
+    exactly these questions."""
+    from scripts.eval_validator_baselines import v0f_triggers
+    questions = [{"question_id": r["question_id"], "db_id": r["db_id"], "sample_idx": None, "ex": False} for r in rows]
+    matched = v0f_triggers(questions, read_jsonl_lf(v0_path), expected_n=len(rows))
+    keep = {m["question_id"] for m in matched if m["triggered"]}
+    return [r for r in rows if r["question_id"] in keep]
+
+
 def read_ids_file(path) -> List[str]:
     """One question_id per line, LF only (QUC s3.4)."""
     parts = Path(path).read_bytes().split(b"\n")
@@ -298,7 +308,7 @@ def generate_candidates(rows, split, generator, schema_fn, out_dir, meta, k=K, s
         raise ValueError(f"meta lacks {missing}")
     if not isinstance(k, int) or k < 1:
         raise ValueError("k must be a positive integer")
-    if not rows:
+    if not rows and "v0_predictions_sha256" not in meta:  # V0-F may have nothing to regenerate
         raise ValueError("no questions")
     stem = SPLIT_FILE[split]
     qids = [r["question_id"] for r in rows]
@@ -509,6 +519,8 @@ def main(argv=None) -> dict:
     p.add_argument("--ids-file", help="one question_id per line, in this order")
     p.add_argument("--limit", type=int, help="first N ids; written to <out-dir>/limit_<N>/")
     p.add_argument("--train-data", nargs="+", help="train JSONL path(s) for the overlap check (bird_dev only, required)")
+    p.add_argument("--triggered-by", help="V0 predictions.jsonl (bird_dev only): only the questions whose V0 SQL "
+                                          "did not run (V0-F); written to <out-dir>/triggered/")
     p.add_argument("--db-dir", default="/content/bird_db")
     p.add_argument("--device", help="default cuda:0 if available, else cpu")
     p.add_argument("--cpu-mode", action="store_true", help="fake generator, no model; check numbers only")
@@ -524,6 +536,8 @@ def main(argv=None) -> dict:
         raise SystemExit("--cpu-mode is forbidden for --split bird_dev (no check runs on test.jsonl)")
     if (a.split == "bird_dev") != bool(a.train_data):
         raise SystemExit("--train-data is required for --split bird_dev and only read there")
+    if a.triggered_by and a.split != "bird_dev":
+        raise SystemExit("--triggered-by is only allowed with --split bird_dev")
 
     from scripts.colab.run_stage import LOCAL_DB_DIR, code_provenance, ensure_databases
     from src.evaluation.generator_only import full_schema, load_sprime, make_sprime_schema_fn
@@ -535,12 +549,16 @@ def main(argv=None) -> dict:
         check_train_eval_no_overlap([Path(t) for t in a.train_data], rows)
         if a.schema_mode == "sprime":
             check_sprime_coverage(load_sprime_entries(a.sprime_file), rows, expected_dbs=BIRD_DEV_NUM_DBS)
+    if a.triggered_by:  # after the checks above, which need the full split
+        rows = triggered_rows(rows, a.triggered_by)
 
     out_dir = Path(a.out_dir)
     if a.cpu_mode:
         out_dir = out_dir / "cpu_mode"
     if a.limit:
         out_dir = out_dir / f"limit_{a.limit}"
+    if a.triggered_by:  # never shares a folder with a full run
+        out_dir = out_dir / "triggered"
     provenance = code_provenance()
     launches = sorted(out_dir.glob(f"launch-{a.split}-*.json"))
     if (out_dir / _names(a.split)["partial"]).exists() and launches:
@@ -579,6 +597,8 @@ def main(argv=None) -> dict:
             "sprime_file": a.sprime_file, "max_prompt_length": a.max_prompt_length, "prompt_format": PROMPT_FORMAT,
             "input_sha256": sha256_file(a.input), "ids_sha256": ids_sha256([r["question_id"] for r in rows]),
             "ids_file": a.ids_file, "limit": a.limit, "db_dir": a.db_dir, "cpu_mode": a.cpu_mode}
+    if a.triggered_by:  # part of the resume check
+        meta["v0_predictions_sha256"] = sha256_file(a.triggered_by)
     summary = generate_candidates(rows, a.split, generator, schema_fn, str(out_dir), meta, k=a.k)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     if a.cpu_mode or a.limit or provenance["dirty"]:

@@ -329,6 +329,19 @@ class DecisionTest(Base):
 
 
 class SubsetTest(unittest.TestCase):
+    def test_triggered_rows(self):
+        rows = [{"question_id": f"test:{i}", "db_id": "d", "SQL": "SELECT 1"} for i in range(4)]
+        v0 = [{"question_id": f"test:{i}", "db_id": "d", "exec_ok": i in (0, 2), "ex": False} for i in (3, 2, 1, 0)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "predictions.jsonl"
+            write_jsonl(path, v0)
+            self.assertEqual(gc.triggered_rows(rows, path), [rows[1], rows[3]], "input order, not V0 file order")
+            for bad in (v0[:3], v0 + v0[:1], [dict(v0[0], db_id="x")] + v0[1:], [dict(v0[0], ex=True)] + v0[1:],
+                        [dict(v0[0], question_id="test:9")] + v0[1:], [dict(v0[0], exec_ok=None)] + v0[1:]):
+                write_jsonl(path, bad)
+                with self.assertRaises(ValueError):
+                    gc.triggered_rows(rows, path)
+
     def test_train_subset_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "train_filtered.jsonl"
@@ -376,6 +389,13 @@ class CpuModeTest(Base):
         with self.assertRaises(SystemExit):
             gc.main(base + ["--schema-mode", "sprime"])
         self.assertFalse(self.out.exists() and any(self.out.iterdir()))
+
+    def test_triggered_by_only_on_bird_dev(self):
+        with self.assertRaisesRegex(SystemExit, "--triggered-by is only allowed with --split bird_dev"):
+            gc.main(["--split", "cal_b", "--input", str(self.cal_b), "--checkpoint", "fake", "--schema-mode", "full",
+                     "--out-dir", str(self.out), "--max-prompt-length", "2048", "--db-dir", DB_DIR, "--cpu-mode",
+                     "--triggered-by", str(self.cal_b)])
+        self.assertFalse(self.out.exists())
 
     def test_ids_file(self):
         ids = self.dir / "ids.txt"
