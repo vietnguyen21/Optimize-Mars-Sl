@@ -1,6 +1,6 @@
 """
-Generate S1.5 publication-ready tables (Markdown & LaTeX), figures (PNG & PDF),
-and grounding section draft (including the 'no GNN' limitation) strictly from
+Generate S1.5/S1.6 publication-ready tables (Markdown & LaTeX), figures (PNG, PDF, TeX),
+and grounding section draft (including all documented limitations) strictly from
 measured cal-A and train artifacts. Never reads or reports BIRD-dev (test) metrics,
 and refuses to overwrite existing output files.
 """
@@ -21,7 +21,14 @@ from src.training.runtime import dataset_fingerprint
 
 
 DRIVE_PREFIX = "/content/drive/MyDrive/Text2SQL_Colab/"
-LITE_SQL_REF_TPR25_PCT = 95.23  # LitE-SQL 0.6B reported TPR@25 on BIRD-dev (literature reference)
+
+# Verified literature reference:
+# Piao, Lee, & Park (2026), Findings of EACL 2026, pp. 3593-3608
+# DOI: 10.18653/v1/2026.findings-eacl.186 | arXiv:2510.09014v2
+LITE_SQL_REF_TPR25_PCT = 95.23
+LITE_SQL_REF_SLR_PCT = 82.31
+LITE_SQL_REF_FPR_PCT = 80.28
+LITE_SQL_REF_SPLIT = "subsampled-BIRD (n=147)"
 
 
 def _rel_path(path_str: str) -> str:
@@ -29,6 +36,10 @@ def _rel_path(path_str: str) -> str:
     if s.startswith(DRIVE_PREFIX):
         return s[len(DRIVE_PREFIX) :]
     return s
+
+
+def _tex_escape(text: str) -> str:
+    return str(text).replace("_", "\\_")
 
 
 def _detect_git_commit() -> str:
@@ -94,35 +105,48 @@ def _delta_num(a: float, b: float) -> str:
     return f"{sign}{diff:.2f}"
 
 
-def _build_retrieval_tables(metrics: dict, run_id: str) -> tuple:
+def _build_retrieval_tables(
+    metrics: dict,
+    run_id: str,
+    provenance_label: str,
+    litesql_page_note: str = "Table 3, Sec. 5.3",
+) -> tuple:
     split = str(metrics.get("split", ""))
     if split.lower() == "test":
-        raise ValueError("Refusing to include test (BIRD-dev) metrics in S1.5 paper assets")
+        raise ValueError("Refusing to include test (BIRD-dev) metrics in paper assets")
 
     n = int(metrics["n"])
     seed = int(metrics["seed"])
     temp = float(metrics["temperature"])
-    commit = str(metrics["commit"])
+    metrics_commit = str(metrics["commit"])
+    split_tex = "cal-A" if split == "cal_a" else _tex_escape(split)
 
     md = "\n".join(
         [
             "# Table 1: Schema Grounding Retrieval Performance on cal-A",
             "",
-            f"- Source run: `{run_id}` | split: `{split}` (n={n}) | seed={seed} | temperature={temp} | commit=`{commit}`",
-            "- Note: Our column retriever follows the LitE-SQL HN-SupCon formulation (cited as baseline, not a new contribution); the Node-Weighted Steiner Tree (NWST) is our structural addition.",
+            f"- Source run: `{run_id}` | split: `cal-A` (`{split}`, n={n}) | seed={seed} | temperature={temp} | metrics commit=`{metrics_commit}` | assets generator: `{provenance_label}`",
+            "- Note: Our column retriever adopts the LitE-SQL HN-SupCon formulation (Piao et al., 2026; cited as baseline, not a new contribution); the Node-Weighted Steiner Tree (NWST) is our structural addition.",
+            "- Metric note: `S' tables connected` measures whether the tables selected in $S'$ form a single connected component via $S'$ foreign-key edges (not gold-SQL join connectivity).",
             "",
-            "| System / Variant | Split (n) | Table Recall | Table Prec. | Col Recall | Col Prec. | TPR@25 | JOIN Conn. | Mean $|S'|$ |",
+            "| System / Variant | Split (n) | Table Recall | Table Prec. | Col Recall | Col Prec. | TPR@25 | S' tables connected | Mean $|S'|$ |",
             "|---|---|---:|---:|---:|---:|---:|---:|---:|",
-            f"| LitE-SQL 0.6B (literature ref.)* | BIRD-dev (1534) | — | — | — | — | {LITE_SQL_REF_TPR25_PCT:.2f}% | — | 25.00 |",
+            f"| LitE-SQL 0.6B (Piao et al., 2026)* | {LITE_SQL_REF_SPLIT} | — | — | — | — | {LITE_SQL_REF_TPR25_PCT:.2f}% | — | — |",
             (
-                f"| **Ours (R1 HN-SupCon + NWST)** | `{split}` ({n}) | "
+                f"| **Ours (R1 HN-SupCon + NWST)** | cal-A ({n}) | "
                 f"{_pct(metrics['table_recall'])} | {_pct(metrics['table_precision'])} | "
                 f"{_pct(metrics['column_recall'])} | {_pct(metrics['column_precision'])} | "
                 f"{_pct(metrics['tpr_at_25'])} | {_pct(metrics['join_connected_rate'])} | "
                 f"{metrics['mean_s_prime_cols']:.2f} |"
             ),
             "",
-            "*LitE-SQL reported TPR@25 on BIRD-dev is shown only as a literature reference (different evaluation split; BIRD-dev metrics are reserved for final E2E evaluation).",
+            (
+                "*Reference only (different split): Piao, Lee, & Park (2026), \"LitE-SQL: A Lightweight and Efficient Text-to-SQL "
+                "Framework with Vector-based Schema Linking and Execution-Guided Self-Correction\", Findings of EACL 2026, pp. 3593–3608 "
+                f"(DOI: `10.18653/v1/2026.findings-eacl.186`; `arXiv:2510.09014v2`), {litesql_page_note} "
+                f"(subsampled-BIRD, 10% per DB, n=147, k=25: TPR={LITE_SQL_REF_TPR25_PCT:.2f}%, SLR={LITE_SQL_REF_SLR_PCT:.2f}%, "
+                f"FPR={LITE_SQL_REF_FPR_PCT:.2f}%). Mean $|S'|$ is not reported in Table 3 (marked \"—\")."
+            ),
             "",
         ]
     )
@@ -130,18 +154,25 @@ def _build_retrieval_tables(metrics: dict, run_id: str) -> tuple:
     tex = "\n".join(
         [
             "% Auto-generated by scripts/make_s1_paper_assets.py",
-            f"% run_id={run_id}, split={split}, n={n}, seed={seed}, temp={temp}, commit={commit}",
+            f"% run_id={run_id}, split={split}, n={n}, seed={seed}, temp={temp}, metrics_commit={metrics_commit}",
+            f"% assets_generator={provenance_label}",
             "\\begin{table}[t]",
             "\\centering",
             "\\small",
-            f"\\caption{{Schema grounding retrieval metrics on \\texttt{{{split}}} ($n={n}$, seed={seed}, $\\tau={temp}$). "
-            "LitE-SQL 0.6B TPR@25 on BIRD-dev is included strictly as a literature reference (different split).}",
+            (
+                f"\\caption{{Schema grounding retrieval metrics on \\texttt{{{split_tex}}} ($n={n}$, seed={seed}, $\\tau={temp}$). "
+                f"$^\\dagger$LitE-SQL 0.6B TPR@25 ($95.23\\%$, SLR $82.31\\%$, subsampled-BIRD, $n=147$, $k=25$) is taken from "
+                f"{_tex_escape(litesql_page_note)} strictly as a reference on a different split; mean $|S'|$ is not reported. "
+                "$S'$ tables conn. measures whether selected tables in $S'$ form one connected component via $S'$ foreign-key edges (not gold-SQL joins).}"
+            ),
             "\\label{tab:s1-retrieval-cal-a}",
+            "\\setlength{\\tabcolsep}{4pt}",
+            "\\resizebox{\\linewidth}{!}{%",
             "\\begin{tabular}{lccccccc}",
             "\\toprule",
-            "Method & Table R & Table P & Col R & Col P & TPR@25 & JOIN Conn. & Mean $|S'|$ \\\\",
+            "Method & Table R & Table P & Col R & Col P & TPR@25 & $S'$ tables conn. & Mean $|S'|$ \\\\",
             "\\midrule",
-            f"LitE-SQL 0.6B (lit. ref.)$^\\dagger$ & -- & -- & -- & -- & {LITE_SQL_REF_TPR25_PCT:.2f}\\% & -- & 25.00 \\\\",
+            f"LitE-SQL 0.6B~\\citep{{piao2026litesql}}$^\\dagger$ & -- & -- & -- & -- & {LITE_SQL_REF_TPR25_PCT:.2f}\\% & -- & -- \\\\",
             (
                 f"Ours (LitE-SQL + NWST) & {_pct_tex(metrics['table_recall'])} & {_pct_tex(metrics['table_precision'])} & "
                 f"{_pct_tex(metrics['column_recall'])} & {_pct_tex(metrics['column_precision'])} & "
@@ -149,7 +180,8 @@ def _build_retrieval_tables(metrics: dict, run_id: str) -> tuple:
                 f"{metrics['mean_s_prime_cols']:.2f} \\\\"
             ),
             "\\bottomrule",
-            "\\end{tabular}",
+            "\\end{tabular}%",
+            "}",
             "\\end{table}",
             "",
         ]
@@ -157,10 +189,15 @@ def _build_retrieval_tables(metrics: dict, run_id: str) -> tuple:
     return md, tex
 
 
-def _build_ablation_tables(ablation_rows: list, run_id: str, commit: str) -> tuple:
+def _build_ablation_tables(
+    ablation_rows: list,
+    run_id: str,
+    csv_source_commit: str,
+    provenance_label: str,
+) -> tuple:
     by_key = {(r["method"], r["k"]): r for r in ablation_rows}
     if ("steiner_tree", 25) not in by_key or ("top_k", 25) not in by_key:
-        raise ValueError("ablation_steiner_topk.csv must contain both steiner_tree and top_k at k=25")
+        raise ValueError("ablation CSV must contain both steiner_tree and top_k at k=25")
 
     st = by_key[("steiner_tree", 25)]
     tk = by_key[("top_k", 25)]
@@ -172,12 +209,14 @@ def _build_ablation_tables(ablation_rows: list, run_id: str, commit: str) -> tup
         [
             "# Table 2: Ablation Study — Node-Weighted Steiner Tree vs. Top-K Alone (cal-A)",
             "",
-            f"- Source run: `{run_id}` | split: `cal_a` (n={n}) | same retriever (`k=25`) | commit=`{commit}`",
+            f"- Source run: `{run_id}` | split: `cal-A` (n={n}) | same retriever (`k=25`)",
+            f"- Provenance: source CSV commit=`{csv_source_commit}`; assets generator: `{provenance_label}`",
+            "- Metric note: `S' tables connected` measures whether selected tables in $S'$ form a single connected component via $S'$ foreign-key edges (not gold-SQL join connectivity).",
             "",
-            "| Method | k | n | Table Recall | Table Prec. | Col Recall | Col Prec. | TPR@25 | JOIN Conn. | Mean $|S'|$ |",
+            "| Method | k | n | Table Recall | Table Prec. | Col Recall | Col Prec. | TPR@25 | S' tables connected | Mean $|S'|$ |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             (
-                f"| Top-K Only (LitE-SQL) | {tk['k']} | {tk['n']} | "
+                f"| Top-K Only (k=25) | {tk['k']} | {tk['n']} | "
                 f"{_pct(tk['table_recall'])} | {_pct(tk['table_precision'])} | "
                 f"{_pct(tk['column_recall'])} | {_pct(tk['column_precision'])} | "
                 f"{_pct(tk['tpr_at_25'])} | {_pct(tk['join_connected_rate'])} | "
@@ -201,18 +240,27 @@ def _build_ablation_tables(ablation_rows: list, run_id: str, commit: str) -> tup
         ]
     )
 
+    csv_short = csv_source_commit[:7] if len(csv_source_commit) == 40 else csv_source_commit
     tex = "\n".join(
         [
             "% Auto-generated by scripts/make_s1_paper_assets.py",
-            f"% run_id={run_id}, split=cal_a, n={n}, k=25, commit={commit}",
+            f"% run_id={run_id}, split=cal-A, n={n}, k=25, source_csv_commit={csv_source_commit}",
+            f"% assets_generator={provenance_label}",
             "\\begin{table}[t]",
             "\\centering",
             "\\small",
-            f"\\caption{{Ablation comparing Node-Weighted Steiner Tree (NWST) against Top-$k$ retrieval alone on \\texttt{{cal-A}} ($n={n}$, $k=25$, identical retriever).}}",
+            (
+                f"\\caption{{Ablation comparing Node-Weighted Steiner Tree (NWST) against Top-$k$ retrieval alone on \\texttt{{cal-A}} "
+                f"($n={n}$, $k=25$, identical retriever; source CSV from \\texttt{{{_tex_escape(csv_short)}}}; "
+                f"assets generator: \\texttt{{{_tex_escape(provenance_label)}}}). "
+                "$S'$ tables conn. measures connectivity among tables selected in $S'$ (not gold-SQL joins).}"
+            ),
             "\\label{tab:s1-ablation-steiner-topk}",
+            "\\setlength{\\tabcolsep}{4pt}",
+            "\\resizebox{\\linewidth}{!}{%",
             "\\begin{tabular}{lccccccc}",
             "\\toprule",
-            "Method & Table R & Table P & Col R & Col P & TPR@25 & JOIN Conn. & Mean $|S'|$ \\\\",
+            "Method & Table R & Table P & Col R & Col P & TPR@25 & $S'$ tables conn. & Mean $|S'|$ \\\\",
             "\\midrule",
             (
                 f"Top-$k$ Only ($k=25$) & {_pct_tex(tk['table_recall'])} & {_pct_tex(tk['table_precision'])} & "
@@ -237,7 +285,8 @@ def _build_ablation_tables(ablation_rows: list, run_id: str, commit: str) -> tup
                 f"{_delta_num(st['mean_s_prime_cols'], tk['mean_s_prime_cols'])} \\\\"
             ),
             "\\bottomrule",
-            "\\end{tabular}",
+            "\\end{tabular}%",
+            "}",
             "\\end{table}",
             "",
         ]
@@ -262,14 +311,14 @@ def _render_ablation_figure(st: dict, tk: dict, out_png: Path, out_pdf: Path) ->
         ("Col\nRecall", "column_recall"),
         ("Col\nPrec.", "column_precision"),
         ("TPR@25", "tpr_at_25"),
-        ("JOIN\nConn.", "join_connected_rate"),
+        ("S' tables\nconnected", "join_connected_rate"),
     ]
     labels = [m[0] for m in metric_specs]
     tk_vals = [tk[m[1]] * 100.0 for m in metric_specs]
     st_vals = [st[m[1]] * 100.0 for m in metric_specs]
 
     fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(10.5, 4.2), gridspec_kw={"width_ratios": [2.4, 1.0]}
+        1, 2, figsize=(10.6, 4.6), gridspec_kw={"width_ratios": [2.45, 1.0]}
     )
 
     x = list(range(len(labels)))
@@ -296,11 +345,16 @@ def _render_ablation_figure(st: dict, tk: dict, out_png: Path, out_pdf: Path) ->
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, fontsize=9)
     ax1.set_ylabel("Score (%)", fontsize=10)
-    ax1.set_ylim(0, 112)
-    ax1.set_title(f"(a) Retrieval & Connectivity on cal-A (n={st['n']})", fontsize=10.5, fontweight="bold")
+    ax1.set_ylim(0, 114)
+    ax1.set_yticks([0, 20, 40, 60, 80, 100])
+    ax1.set_title(
+        f"(a) Retrieval & S' Connectivity on cal-A (n={st['n']})",
+        fontsize=10.5,
+        fontweight="bold",
+        pad=10,
+    )
     ax1.grid(axis="y", linestyle="--", alpha=0.4)
     ax1.set_axisbelow(True)
-    ax1.legend(loc="upper right", frameon=True, fontsize=8.5)
 
     for bars in (bars_tk, bars_st):
         for bar in bars:
@@ -312,7 +366,7 @@ def _render_ablation_figure(st: dict, tk: dict, out_png: Path, out_pdf: Path) ->
                 textcoords="offset points",
                 ha="center",
                 va="bottom",
-                fontsize=7.5,
+                fontsize=8,
             )
 
     # Panel (b): Mean |S'| size comparison
@@ -329,7 +383,7 @@ def _render_ablation_figure(st: dict, tk: dict, out_png: Path, out_pdf: Path) ->
     max_sz = max(size_vals) if size_vals else 30.0
     ax2.set_ylim(0, max_sz * 1.25)
     ax2.set_ylabel("Mean Columns |S'|", fontsize=10)
-    ax2.set_title("(b) Compactness |S'|", fontsize=10.5, fontweight="bold")
+    ax2.set_title("(b) Compactness |S'|", fontsize=10.5, fontweight="bold", pad=10)
     ax2.grid(axis="y", linestyle="--", alpha=0.4)
     ax2.set_axisbelow(True)
 
@@ -346,11 +400,48 @@ def _render_ablation_figure(st: dict, tk: dict, out_png: Path, out_pdf: Path) ->
             fontweight="bold",
         )
 
-    fig.tight_layout()
+    # Place legend cleanly above both panels so it never overlaps bar value labels
+    handles, leg_labels = ax1.get_legend_handles_labels()
+    fig.legend(
+        handles,
+        leg_labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.99),
+        ncol=2,
+        frameon=True,
+        fontsize=9.5,
+    )
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.89])
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=300, bbox_inches="tight")
     fig.savefig(out_pdf, bbox_inches="tight")
     plt.close(fig)
+
+
+def _build_figure_tex(
+    st: dict,
+    run_id: str,
+    csv_source_commit: str,
+    provenance_label: str,
+) -> str:
+    return "\n".join(
+        [
+            "% Auto-generated by scripts/make_s1_paper_assets.py",
+            f"% run_id={run_id}, split=cal-A, n={st['n']}, source_csv_commit={csv_source_commit}",
+            f"% assets_generator={provenance_label}",
+            "\\begin{figure}[t]",
+            "\\centering",
+            "\\includegraphics[width=\\linewidth]{fig_s1_ablation_steiner_topk.pdf}",
+            (
+                f"\\caption{{Comparison of Node-Weighted Steiner Tree (NWST) versus Top-$k$ retrieval alone on \\texttt{{cal-A}} "
+                f"($n={st['n']}$, $k=25$, identical retriever): (a) table/column recall, precision, TPR@25, and $S'$ tables connected "
+                "(connectivity among tables selected in $S'$, not gold-SQL joins); (b) mean compact schema size $|S'|$.}"
+            ),
+            "\\label{fig:s1-ablation-steiner-topk}",
+            "\\end{figure}",
+            "",
+        ]
+    )
 
 
 def _build_section_draft(
@@ -358,12 +449,15 @@ def _build_section_draft(
     st: dict,
     tk: dict,
     run_id: str,
+    csv_source_commit: str,
+    provenance_label: str,
     overlength: dict = None,
+    litesql_page_note: str = "Table 3, Sec. 5.3",
 ) -> str:
     n = int(metrics["n"])
     seed = int(metrics["seed"])
     temp = float(metrics["temperature"])
-    commit = str(metrics["commit"])
+    metrics_commit = str(metrics["commit"])
 
     overlength_en = ""
     overlength_vi = ""
@@ -375,22 +469,41 @@ def _build_section_draft(
         ol_tok = overlength.get("tokenizer_id", "Qwen/Qwen2.5-Coder-3B-Instruct")
         ol_rev = overlength.get("tokenizer_revision", "pinned-revision")
         overlength_en = (
-            f"\n**Prompt-Length Impact on Training Split.** Replacing full schemas with $S'$ "
+            f"\n**Prompt-Length Diagnostic on Training Split.** Replacing full schemas with $S'$ "
             f"leaves {ol_drop}/{ol_n} ({ol_rate:.2f}%) training examples exceeding `max_length={ol_max}` "
-            f"under prompt format `v2` (`{ol_tok}`, revision `{ol_rev}`), informing SFT length budgeting for S3.\n"
+            f"under prompt format `v2` (`{ol_tok}`, revision `{ol_rev}`). This count has not yet undergone "
+            "independent QA verification.\n"
         )
         overlength_vi = (
-            f"\n- **Tác động lên độ dài prompt tập `train`**: Khi thay full schema bằng $S'$, còn "
-            f"**{ol_drop}/{ol_n} ({ol_rate:.2f}%)** mẫu vượt quá `max_length={ol_max}` với định dạng `prompt_format=v2` "
-            f"(tokenizer `{ol_tok}`, revision `{ol_rev}`).\n"
+            f"\n- **Đo độ dài prompt trên `train`**: Khi thay full schema bằng $S'$, còn "
+            f"**{ol_drop}/{ol_n} ({ol_rate:.2f}%)** mẫu vượt `max_length={ol_max}` với `prompt_format=v2` "
+            f"(tokenizer `{ol_tok}`, revision `{ol_rev}`; lưu ý con số này chưa được kiểm độc lập).\n"
+        )
+        lim5_en = (
+            f"5. **Unverified Overlength Count.** The reported training overlength count (`{ol_drop}/{ol_n}` examples "
+            f"exceeding `max_length={ol_max}` under $S'$) has not yet been independently re-verified by QA."
+        )
+        lim5_vi = (
+            f"- **Con số overlength chưa được kiểm**: Số lượng câu `train` vượt `max_length={ol_max}` khi dùng $S'$ "
+            f"(`{ol_drop}/{ol_n}`) là kết quả tự đo, chưa qua kiểm tra độc lập."
+        )
+    else:
+        lim5_en = (
+            "5. **Unverified Overlength Count.** Training overlength counts under $S'$ (when reported from "
+            "`--overlength_json`) have not yet been independently re-verified by QA."
+        )
+        lim5_vi = (
+            "- **Con số overlength chưa được kiểm**: Số lượng câu `train` vượt `max_length` khi dùng $S'$ "
+            "(đọc từ `--overlength_json` khi có) chưa qua kiểm tra độc lập."
         )
 
     return "\n".join(
         [
-            "# S1.5 Draft — Agent 1 (Schema Grounding) Paper Section & Limitations",
+            "# S1.6 Paper Draft — Agent 1 (Schema Grounding) & Limitations",
             "",
-            f"- Traceability: `run_id={run_id}`, `split=cal_a`, `n={n}`, `seed={seed}`, `temperature={temp}`, `commit={commit}`",
-            "- Scope guarantee: Only `cal-A` (and `train` prompt-length diagnostics) are reported here; BIRD-dev (`test`) metrics are excluded.",
+            f"- Traceability: `run_id={run_id}`, `split=cal-A` (`n={n}`, `seed={seed}`, `temperature={temp}`)",
+            f"- Provenance: retrieval metrics commit=`{metrics_commit}`; ablation CSV commit=`{csv_source_commit}`; assets generator: `{provenance_label}`",
+            "- Scope guarantee: Only `cal-A` (and `train` prompt-length diagnostics) are reported; BIRD-dev (`test`) metrics are excluded.",
             "",
             "## 1. English Draft (for Paper)",
             "",
@@ -398,11 +511,11 @@ def _build_section_draft(
             (
                 "To keep prompt length compact for 3B-scale SQL generators while preserving multi-hop JOIN paths, "
                 "Agent 1 decomposes schema grounding into dense column retrieval followed by structural graph completion. "
-                "For column retrieval, we adopt the **LitE-SQL** formulation (Qwen3-Embedding-0.6B fine-tuned with "
+                "For column retrieval, we adopt the **LitE-SQL** formulation \\citep{piao2026litesql} (Qwen3-Embedding-0.6B fine-tuned with "
                 f"Hard-Negative Supervised Contrastive loss, HN-SupCon; temperature $\\tau={temp}$ vs. $0.07$ in LitE-SQL) "
                 "as our retrieval baseline rather than a novel retrieval objective. Given the Top-$k$ ($k=25$) candidate columns, "
-                "our key structural addition is a **Node-Weighted Steiner Tree (NWST)** approximation over the database's "
-                "PK--FK schema graph, which automatically restores intermediate bridge tables and required foreign-key columns."
+                "our structural addition is a **Node-Weighted Steiner Tree (NWST)** approximation over the database's "
+                "PK--FK schema graph, which restores intermediate bridge tables and required foreign-key columns."
             ),
             "",
             "### Retrieval and Ablation Findings on `cal-A`",
@@ -411,15 +524,17 @@ def _build_section_draft(
                 f"{_pct(metrics['table_recall'])} table recall ({_pct(metrics['table_precision'])} precision), "
                 f"{_pct(metrics['column_recall'])} column recall ({_pct(metrics['column_precision'])} precision), "
                 f"and {_pct(metrics['tpr_at_25'])} retriever TPR@25 with an average compact schema size of "
-                f"$|S'|={metrics['mean_s_prime_cols']:.2f}$ columns (Table~\\ref{{tab:s1-retrieval-cal-a}}). "
-                f"In a controlled ablation with the identical retriever on `cal-A` ($n={n}$, $k=25$; Table~\\ref{{tab:s1-ablation-steiner-topk}}, "
-                f"Figure~\\ref{{fig:s1-ablation-steiner-topk}}), adding NWST over Top-$k$ alone changes JOIN connectivity from "
+                f"$|S'|={metrics['mean_s_prime_cols']:.2f}$ columns (Table~\\ref{{tab:s1-retrieval-cal-a}}; for reference only, "
+                f"LitE-SQL 0.6B reports {LITE_SQL_REF_TPR25_PCT:.2f}% TPR and {LITE_SQL_REF_SLR_PCT:.2f}% SLR on subsampled-BIRD, $n=147$, "
+                f"in {litesql_page_note} of \\citealt{{piao2026litesql}}). "
+                f"In a controlled ablation with the identical retriever on `cal-A` ($n={st['n']}$, $k=25$; Table~\\ref{{tab:s1-ablation-steiner-topk}}, "
+                f"Figure~\\ref{{fig:s1-ablation-steiner-topk}}), adding NWST over Top-$k$ alone changes $S'$ table connectivity from "
                 f"{_pct(tk['join_connected_rate'])} to {_pct(st['join_connected_rate'])} "
                 f"({_delta_pct(st['join_connected_rate'], tk['join_connected_rate'])}), table recall from "
                 f"{_pct(tk['table_recall'])} to {_pct(st['table_recall'])} "
                 f"({_delta_pct(st['table_recall'], tk['table_recall'])}), and column recall from "
                 f"{_pct(tk['column_recall'])} to {_pct(st['column_recall'])} "
-                f"({_delta_pct(st['column_recall'], tk['column_recall'])}), at a modest schema-size overhead of "
+                f"({_delta_pct(st['column_recall'], tk['column_recall'])}), at a schema-size overhead of "
                 f"{_delta_num(st['mean_s_prime_cols'], tk['mean_s_prime_cols'])} columns "
                 f"({tk['mean_s_prime_cols']:.2f} $\\rightarrow$ {st['mean_s_prime_cols']:.2f})."
             ),
@@ -427,21 +542,43 @@ def _build_section_draft(
             "",
             "### Limitations (Agent 1 Grounding)",
             (
-                "**No Graph Neural Network (GNN).** In this work, Agent 1 does **not** use a Graph Neural Network "
-                "(e.g., a Relation-Aware Heterogeneous GNN) to propagate structural context across tables and columns before "
-                "retrieval. Column cards are scored independently by the dense encoder, and structural connectivity is enforced "
-                "strictly post-hoc via static NWST solving on the extracted PK--FK graph. Consequently, multi-hop relational "
-                "signals cannot refine column ranking prior to Top-$k$ selection, and databases whose SQLite schemas omit "
-                "explicit foreign-key constraints contain disconnected components that a static Steiner solver cannot bridge."
+                "1. **No Graph Neural Network (GNN).** Agent 1 does not employ a GNN (e.g., a Relation-Aware Heterogeneous GNN) "
+                "to propagate structural context before retrieval. Column cards are scored independently by the dense encoder, "
+                "and connectivity is enforced strictly post-hoc via static NWST solving on the SQLite PK--FK graph; databases "
+                "lacking explicit foreign-key declarations remain disconnected.\n"
+                "2. **S' Table Connectivity Scope.** Our reported `S' tables connected` rate measures whether the tables selected in $S'$ "
+                "form a single connected component via $S'$'s foreign-key edges; it does **not** verify whether the gold SQL's "
+                "specific join path is connected or preserved.\n"
+                "3. **Single Experimental Configuration & No Confidence Intervals.** Grounding results are measured for a single "
+                "random seed (seed=42), a single cutoff ($k=25$), and a single contrastive temperature ($\\tau=0.05$), without "
+                "multi-seed variance estimates or confidence intervals.\n"
+                "4. **In-Sample Training Split Metrics.** Any $S'$ statistics computed on the `train` split are in-sample because "
+                "the dense retriever was fine-tuned on `train`, and therefore cannot be interpreted as generalization performance.\n"
+                + lim5_en
             ),
             "",
-            "## 2. Tóm tắt tiếng Việt (bàn giao cho S7)",
+            "## 2. Verified BibTeX Entry (CrossRef + arXiv)",
+            "```bibtex",
+            "@inproceedings{piao2026litesql,",
+            "  title     = {LitE-SQL: A Lightweight and Efficient Text-to-SQL Framework with Vector-based Schema Linking and Execution-Guided Self-Correction},",
+            "  author    = {Piao, Shengmin and Lee, Jieun and Park, Sanghyun},",
+            "  booktitle = {Findings of the Association for Computational Linguistics: EACL 2026},",
+            "  pages     = {3593--3608},",
+            "  year      = {2026},",
+            "  doi       = {10.18653/v1/2026.findings-eacl.186},",
+            "  eprint    = {2510.09014},",
+            "  archivePrefix = {arXiv},",
+            "}",
+            "```",
             "",
-            f"- **Đóng góp & trích dẫn**: Bộ retriever dùng công thức **LitE-SQL** (Qwen3-Embedding-0.6B + HN-SupCon, $\\tau={temp}$, trích dẫn làm baseline, không nhận là đóng góp mới); phần khác biệt là **Node-Weighted Steiner Tree (NWST)** để khôi phục bảng cầu nối và khóa ngoại JOIN.",
-            f"- **Kết quả trên `cal-A` ($n={n}$)**: Table Recall {_pct(metrics['table_recall'])}, Column Recall {_pct(metrics['column_recall'])}, TPR@25 {_pct(metrics['tpr_at_25'])}, JOIN Connected {_pct(metrics['join_connected_rate'])}, Mean $|S'|={metrics['mean_s_prime_cols']:.2f}$ cột.",
-            f"- **Ablation Steiner vs. Top-K ($k=25, n={n}$)**: JOIN Connected từ {_pct(tk['join_connected_rate'])} $\\rightarrow$ {_pct(st['join_connected_rate'])} ({_delta_pct(st['join_connected_rate'], tk['join_connected_rate'])}), Column Recall từ {_pct(tk['column_recall'])} $\\rightarrow$ {_pct(st['column_recall'])} ({_delta_pct(st['column_recall'], tk['column_recall'])}), kích thước $|S'|$ từ {tk['mean_s_prime_cols']:.2f} $\\rightarrow$ {st['mean_s_prime_cols']:.2f} cột.",
+            "## 3. Tóm tắt hạn chế tiếng Việt (bàn giao cho S7)",
+            "",
+            "- **Không dùng GNN**: Agent 1 chỉ kết hợp bộ nhúng cột độc lập (LitE-SQL HN-SupCon) với giải xấp xỉ cây Steiner tĩnh hậu xử lý trên đồ thị PK–FK, chưa dùng Graph Neural Network để truyền thông điệp cấu trúc trước khi xếp hạng cột.",
+            "- **Phạm vi chỉ số S' tables connected**: Chỉ số này đo *các bảng trong $S'$ có nối được với nhau thành một thành phần liên thông qua cạnh khóa ngoại hay không*, **không** đo độ liên thông riêng của đường nối trong câu SQL đáp án (gold).",
+            "- **Cấu hình đơn lẻ & thiếu khoảng tin cậy**: Kết quả mới đo trên 1 seed (`seed=42`), 1 giá trị $k$ (`k=25`) và 1 nhiệt độ (`temperature=0.05`), chưa có khoảng tin cậy (confidence intervals) hay đánh giá độ lệch nhiều lần chạy.",
+            "- **Số liệu $S'$ trên `train` là in-sample**: Retriever được huấn luyện trên `train`, nên mọi chỉ số $S'$ trên `train` mang tính nội mẫu (in-sample), không đại diện cho khả năng tổng quát hóa.",
+            lim5_vi,
             overlength_vi.strip(),
-            "- **Hạn chế (bắt buộc nêu trong bài báo)**: **Không dùng GNN** (chưa huấn luyện Relation-Aware Heterogeneous GNN để truyền thông điệp trên đồ thị lược đồ trước bước chọn Top-K; chỉ dùng đồ thị PK–FK tĩnh kết hợp cây Steiner hậu xử lý, nên cũng phụ thuộc vào việc schema SQLite có khai báo khóa ngoại tường minh).",
             "",
         ]
     )
@@ -455,15 +592,23 @@ def generate_s1_paper_assets(
     overlength_json_path=None,
     retriever_checkpoint="runs/m1-grounding-seed42-r2/train/grounding/final",
     commit="",
+    litesql_page_note="Table 3, Sec. 5.3",
     skip_figures=False,
 ) -> dict:
-    """Generate S1.5 tables, figures, section draft, and provenance metadata without overwriting."""
+    """Generate S1.5/S1.6 tables, figures, section draft, and metadata without overwriting."""
     metrics_file = Path(retrieval_metrics_path)
     ablation_file = Path(ablation_csv_path)
+    ablation_meta_file = ablation_file.with_suffix(".meta.json")
     out_root = Path(out_dir)
 
     metrics = json.loads(metrics_file.read_text(encoding="utf-8"))
     ablation_rows = _read_ablation_csv(ablation_file)
+
+    if ablation_meta_file.is_file():
+        csv_meta = json.loads(ablation_meta_file.read_text(encoding="utf-8"))
+        csv_source_commit = str(csv_meta.get("commit", "")).strip() or "unknown"
+    else:
+        csv_source_commit = "unknown"
 
     overlength = None
     overlength_file = None
@@ -471,14 +616,38 @@ def generate_s1_paper_assets(
         overlength_file = Path(overlength_json_path)
         overlength = json.loads(overlength_file.read_text(encoding="utf-8"))
 
-    resolved_commit = str(commit).strip() or str(metrics.get("commit", "")).strip() or _detect_git_commit()
+    assets_commit = str(commit).strip() or _detect_git_commit() or str(metrics.get("commit", "")).strip()
+    script_sha256 = dataset_fingerprint(Path(__file__).resolve())
+    assets_short = assets_commit[:7] if assets_commit else "unknown"
+    provenance_label = f"{assets_short} + script hand-in sha256 {script_sha256}"
 
-    ret_md, ret_tex = _build_retrieval_tables(metrics, run_id=run_id)
+    ret_md, ret_tex = _build_retrieval_tables(
+        metrics=metrics,
+        run_id=run_id,
+        provenance_label=provenance_label,
+        litesql_page_note=litesql_page_note,
+    )
     abl_md, abl_tex, st, tk = _build_ablation_tables(
-        ablation_rows, run_id=run_id, commit=resolved_commit
+        ablation_rows=ablation_rows,
+        run_id=run_id,
+        csv_source_commit=csv_source_commit,
+        provenance_label=provenance_label,
+    )
+    fig_tex = _build_figure_tex(
+        st=st,
+        run_id=run_id,
+        csv_source_commit=csv_source_commit,
+        provenance_label=provenance_label,
     )
     draft_md = _build_section_draft(
-        metrics=metrics, st=st, tk=tk, run_id=run_id, overlength=overlength
+        metrics=metrics,
+        st=st,
+        tk=tk,
+        run_id=run_id,
+        csv_source_commit=csv_source_commit,
+        provenance_label=provenance_label,
+        overlength=overlength,
+        litesql_page_note=litesql_page_note,
     )
 
     out_files = {
@@ -486,6 +655,7 @@ def generate_s1_paper_assets(
         "table_retrieval_tex": out_root / "table_s1_retrieval_cal_a.tex",
         "table_ablation_md": out_root / "table_s1_ablation_steiner_topk.md",
         "table_ablation_tex": out_root / "table_s1_ablation_steiner_topk.tex",
+        "figure_ablation_tex": out_root / "fig_s1_ablation_steiner_topk.tex",
         "section_draft_md": out_root / "section_s1_grounding_draft.md",
         "meta_json": out_root / "paper_assets.meta.json",
     }
@@ -502,6 +672,7 @@ def generate_s1_paper_assets(
     _write_lf_text_new(out_files["table_retrieval_tex"], ret_tex)
     _write_lf_text_new(out_files["table_ablation_md"], abl_md)
     _write_lf_text_new(out_files["table_ablation_tex"], abl_tex)
+    _write_lf_text_new(out_files["figure_ablation_tex"], fig_tex)
     _write_lf_text_new(out_files["section_draft_md"], draft_md)
 
     if not skip_figures:
@@ -538,12 +709,21 @@ def generate_s1_paper_assets(
     }
 
     meta = {
-        "task": "S1.5",
+        "task": "S1.6",
         "run_id": run_id,
-        "commit": resolved_commit,
+        "commit": assets_commit,
+        "script_sha256": script_sha256,
+        "assets_generator_provenance": provenance_label,
+        "ablation_source_commit": csv_source_commit,
         "retriever_checkpoint": _rel_path(retriever_checkpoint),
         "no_test_split_metrics": True,
-        "limitations_documented": ["no_gnn"],
+        "limitations_documented": [
+            "no_gnn",
+            "join_connectivity_s_prime_not_gold",
+            "single_seed_k_temperature_no_ci",
+            "train_s_prime_in_sample",
+            "overlength_count_unverified",
+        ],
         "inputs": inputs_meta,
         "outputs": outputs_meta,
         "command": "python " + " ".join(shlex.quote(a) for a in sys.argv),
@@ -567,7 +747,7 @@ def generate_s1_paper_assets(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate S1.5 paper tables, figures, and grounding section draft."
+        description="Generate S1.5/S1.6 paper tables, figures, and grounding section draft."
     )
     parser.add_argument("--retrieval_metrics", required=True)
     parser.add_argument("--ablation_csv", required=True)
@@ -579,6 +759,7 @@ def main():
         default="runs/m1-grounding-seed42-r2/train/grounding/final",
     )
     parser.add_argument("--commit", default="")
+    parser.add_argument("--litesql_page_note", default="Table 3, Sec. 5.3")
     parser.add_argument("--skip_figures", action="store_true")
     args = parser.parse_args()
 
@@ -590,6 +771,7 @@ def main():
         overlength_json_path=args.overlength_json,
         retriever_checkpoint=args.retriever_checkpoint,
         commit=args.commit,
+        litesql_page_note=args.litesql_page_note,
         skip_figures=args.skip_figures,
     )
     print(json.dumps(meta, indent=2, ensure_ascii=False))
