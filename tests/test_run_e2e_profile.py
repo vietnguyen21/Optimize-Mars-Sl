@@ -29,6 +29,7 @@ class FakePipeline:
     def __init__(self, prompt_too_long, too_long=()):
         self.prompt_too_long, self.too_long = prompt_too_long, set(too_long)
         self.seen, self.greedy_calls, self.seeds, self.sampled, self.pending = [], [], [], [], []
+        self.greedy_inputs, self.sample_inputs, self.max_prompt_lengths = [], [], []
 
     def encode(self, texts, **kwargs):
         self.seen += texts
@@ -37,6 +38,7 @@ class FakePipeline:
     def greedy(self, question, schema, evidence):
         self.seen += [question, schema, evidence]
         self.greedy_calls.append(question)
+        self.greedy_inputs.append((question, schema, evidence))
         if question in self.too_long:
             return {"sql": "", "tokens_in": 3000, "tokens_out": 0, "overlength": True}
         return {"sql": BAD if int(question[1:]) % 5 == 0 else GOOD, "tokens_in": 100, "tokens_out": 10,
@@ -46,6 +48,7 @@ class FakePipeline:
         assert num_candidates == 1
         self.seen += [str(inp.model_dump()), str(inp.sub_schema.model_dump())]
         self.sampled.append((inp.question, inp.temperature, inp.top_p, inp.top_k))
+        self.sample_inputs.append((inp.question, inp.sub_schema.ddl_statements, inp.evidence))
         if inp.question in self.too_long:
             raise self.prompt_too_long("too long")
         sql = (BAD, OTHER, GOOD, GOOD)[len(self.pending)]
@@ -129,6 +132,39 @@ class RunE2EProfileTests(unittest.TestCase):
                 self.assertGreaterEqual(row[stage], 0, stage)
             self.assertGreater(row["encode_s"], 0)
             self.assertGreater(row["vote_exec_s"], 0)  # the real majority_vote_v1 ran on the mini database
+
+    def test_time_goes_to_the_stage_that_spent_it(self):
+        clock = [0]
+
+        def costing(cost, fn):
+            def run(*args, **kwargs):
+                clock[0] += cost
+                return fn(*args, **kwargs)
+            return run
+
+        from src.grounding.embedding_retriever import LitESQLEmbeddingRetriever
+        vote = self.e2e.majority_vote
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch.object(
+                self.e2e, "time", types.SimpleNamespace(perf_counter=lambda: clock[0])))
+            for owner, name, cost in ((FakePipeline, "encode", 1), (LitESQLEmbeddingRetriever, "retrieve", 2),
+                                      (self.e2e.NodeWeightedSteinerTree, "build_compact_subschema", 4),
+                                      (self.e2e, "sprime_schema", 8), (FakePipeline, "greedy", 16),
+                                      (self.e2e, "execute_query_safely", 32), (FakePipeline, "generate", 64),
+                                      (vote, "execute_readonly_sqlite", 128), (vote, "majority_vote_v1", 1024)):
+                patches.enter_context(mock.patch.object(owner, name, costing(cost, getattr(owner, name))))
+            _, rows, _ = self.measure()
+        expected = {"encode_s": 1, "select_s": 2, "steiner_s": 4, "schema_s": 8, "greedy_s": 16, "greedy_exec_s": 32,
+                    "sample_s": 4 * 64, "vote_exec_s": 4 * 128, "vote_s": 1024}
+        for row in rows:
+            self.assertEqual({stage: row[stage] for stage in self.e2e.STAGES}, expected)
+
+    def test_both_generators_get_the_same_schema_and_evidence(self):
+        fake, _, _ = self.measure()
+        self.assertEqual(fake.sample_inputs, [x for x in fake.greedy_inputs for _ in range(4)])
+        for question, schema, evidence in fake.greedy_inputs:
+            self.assertIn("CREATE TABLE", schema)
+            self.assertEqual(evidence, "e" + question[1:])
 
     def test_no_gold_reaches_any_stage(self):
         fake, rows, _ = self.measure()
@@ -276,11 +312,18 @@ class RunE2EProfileTests(unittest.TestCase):
         adapter, retriever = self.tmp / "adapter", self.tmp / "retriever"
         for folder in (adapter, retriever):
             folder.mkdir(exist_ok=True)
+
+        def build(result):
+            def factory(*args, **kwargs):
+                fake.max_prompt_lengths.append(kwargs["max_prompt_length"])
+                return result
+            return factory
+
         with mock.patch.object(runtime, "load_causal_model", load_generator), \
                 mock.patch.object(runtime, "seed_everything", fake.seeds.append), \
                 mock.patch.object(self.e2e, "load_embedding_model", lambda path: (fake, path)), \
-                mock.patch.object(self.e2e, "make_hf_generate_fn", lambda *a, **kw: fake.greedy), \
-                mock.patch.object(self.e2e, "CandidateGenerator", lambda *a, **kw: fake), \
+                mock.patch.object(self.e2e, "make_hf_generate_fn", build(fake.greedy)), \
+                mock.patch.object(self.e2e, "CandidateGenerator", build(fake)), \
                 mock.patch.object(self.e2e, "capture_sampling", lambda *a: fake.usage), \
                 mock.patch.dict(os.environ):
             return self.main("--checkpoint", str(adapter), "--retriever-checkpoint", str(retriever))
@@ -316,6 +359,7 @@ class RunE2EProfileTests(unittest.TestCase):
                     "retriever_sha256"):
             self.assertEqual(profile[key], launch[key], key)
         self.assertEqual(fake.seeds[0], 42)
+        self.assertEqual(fake.max_prompt_lengths, [2048, 2048])
 
     def test_existing_output_not_overwritten(self):
         fake = FakePipeline(self.e2e.PromptTooLongError)
