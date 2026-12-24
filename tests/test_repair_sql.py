@@ -19,7 +19,7 @@ if HAS_RESOURCE:  # src.evaluation.metrics needs it (Unix)
 
 HAS_SQLGLOT = importlib.util.find_spec("sqlglot") is not None
 SENTINEL = "GOLD_SENTINEL"
-GOLD = f"SELECT name FROM customer WHERE id = 1 /* {SENTINEL} */"
+GOLD = f"SELECT name FROM customer WHERE id = 1 /* {SENTINEL}"  # + " <line> */"
 RIGHT, WRONG, FAILS = "SELECT 'An'", "SELECT 'Binh'", "SELECT nope FROM customer"
 CHECKPOINT = "runs/m3-sft-jepa-seed42/train/sft_jepa_3b/checkpoint-838"
 DDL = """CREATE TABLE customer (id INTEGER PRIMARY KEY, name TEXT);
@@ -84,7 +84,8 @@ class RunTest(unittest.TestCase):
         data, cands, v1, sprime = [], [], [], []
         for i, (first, second, chosen) in enumerate(QUESTIONS):
             qid, db = f"retrieval_dev:{i}", "db1" if i < 3 else "db2"
-            data.append({"db_id": db, "question": f"Question {i}?", "evidence": f"hint {i}", "SQL": GOLD})
+            data.append({"db_id": db, "question": f"Question {i}?", "evidence": f"hint {i}",
+                         "SQL": f"{GOLD} {i} */"})
             sqls = [first, second, second, second]
             for k, sql in enumerate(sqls):
                 cands.append({"question_id": qid, "db_id": db, "split": split, "generator_checkpoint": CHECKPOINT,
@@ -135,6 +136,20 @@ class RunTest(unittest.TestCase):
         self.assertEqual([report["arms"]["repair"][k] for k in ("right", "gained", "lost")], [0, 0, 1])
         self.assertEqual(report["conditions"][1]["value"], 0)  # db1 loses, db2 is a tie
 
+    def test_decision_uses_control_and_net_gain(self):
+        class Mixed(FakeGenerator):
+            def generate(self, inp, **kw):
+                self.answers["repair"] = WRONG if "Question 1?" in inp.question else RIGHT
+                return super().generate(inp, **kw)
+
+        with patch.object(rs, "column_fix", lambda sql, db_path, tables: ""):
+            report = self.run_main(Mixed(control=RIGHT))
+        self.assertEqual([report["arms"][arm]["right"] for arm in rs.ARMS], [2, 3, 1])
+        self.assertIn("control right (3)", report["conditions"][2]["condition"])
+        db1 = report["arms"]["repair"]["per_db"]["db1"]
+        self.assertEqual((db1["gained"], db1["lost"]), (1, 1))
+        self.assertEqual(report["conditions"][1]["value"], 1)  # only db2 has a net gain
+
     def test_gate(self):
         generator = FakeGenerator()
         for gate in ({"GATE_QUESTIONS": 4}, {"GATE_V1_RIGHT": 2}):
@@ -151,6 +166,7 @@ class RunTest(unittest.TestCase):
 
     def test_real_gate_constants(self):
         self.doCleanups()
+        self.assertEqual((rs.MAX_PROMPT_LENGTH, rs.MAX_NEW_TOKENS), (2048, 256))  # the frozen run
         self.assertEqual((rs.GATE_QUESTIONS, rs.GATE_V1_RIGHT, rs.MIN_RIGHT, rs.MIN_GAIN_DBS), (101, 34, 48, 3))
         self.assertTrue(rs.INPUT_SHA256["candidates"].startswith("f14c3e8f"))
         self.assertTrue(rs.INPUT_SHA256["candidates"].endswith("7269"))
@@ -254,6 +270,43 @@ class RunTest(unittest.TestCase):
         with patch.object(rs, "generation_input", side_effect=AssertionError("generated again")), \
                 patch.object(rs, "open", side_effect=AssertionError("partial file reopened"), create=True):
             self.assertEqual(self.run_main()["arms"]["repair"]["right"], 3)
+
+    def test_failed_gold_stops_then_rerun_finishes(self):
+        real = rs.execute_query_safely
+        for failing in ([1], [2], [1, 2]):  # V1 is right on question 1 and wrong on question 2
+            def gold_fails(sql, *args):
+                if any(sql == f"{GOLD} {i} */" for i in failing):
+                    return False, "interrupted"
+                return real(sql, *args)
+
+            with self.subTest(failing), patch.object(rs, "execute_query_safely", gold_fails):
+                with self.assertRaises(SystemExit) as stop:
+                    self.run_main()
+                self.assertEqual(str(stop.exception).splitlines()[1:],
+                                 [f"retrieval_dev:{i}: interrupted" for i in failing])
+                self.assertFalse(list(self.out("").glob("report_repair.*")))
+        generator = FakeGenerator()
+        self.assertEqual(self.run_main(generator)["arms"]["repair"]["right"], 3)
+        self.assertEqual(generator.inputs, [])
+
+    def test_stop_between_the_two_report_files(self):
+        real = rs.write_new
+
+        def stop_at_json(path, text):
+            if path.name == "report_repair.json":
+                raise KeyboardInterrupt
+            real(path, text)
+
+        with patch.object(rs, "write_new", stop_at_json), self.assertRaises(KeyboardInterrupt):
+            self.run_main()
+        self.assertTrue(self.out("report_repair.txt").exists())
+        generator = FakeGenerator()
+        self.run_main(generator)
+        self.assertEqual(generator.inputs, [])
+        before = [self.out(f"report_repair.{ext}").read_bytes() for ext in ("json", "txt")]
+        with self.assertRaisesRegex(SystemExit, "finished"):
+            self.run_main()
+        self.assertEqual([self.out(f"report_repair.{ext}").read_bytes() for ext in ("json", "txt")], before)
 
     def test_other_splits_refused(self):
         for name in ("cal_b.jsonl", "test.jsonl", "train.jsonl"):

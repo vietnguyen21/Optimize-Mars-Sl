@@ -250,15 +250,19 @@ def generate(items, make_generator, schema_fn, out, meta, seed_fn) -> dict:
 
 def score(items, v1, new_sql, data_path, db_dir) -> list:
     """One row per question; new_sql = {(question_id, arm): SQL}. EX = BIRD rule, 30 s."""
-    gold = {r["question_id"]: r["SQL"] for r in load_input("cal_a", data_path)}
+    gold_sql = {r["question_id"]: r["SQL"] for r in load_input("cal_a", data_path)}
+    gold = {i["question_id"]: execute_query_safely(gold_sql[i["question_id"]], resolve_db(db_dir, i["db_id"]),
+                                                   TIMEOUT_S) for i in items}
+    failed = [f"{qid}: {result}" for qid, (ok, result) in gold.items() if not ok]
+    if failed:  # otherwise every new SQL of these questions would silently count as wrong
+        raise SystemExit("Gold SQL does not execute; no report is written:\n" + "\n".join(failed))
     rows = []
     for item in items:
         qid, db_path = item["question_id"], resolve_db(db_dir, item["db_id"])
-        gold_ok, gold_rows = execute_query_safely(gold[qid], db_path, TIMEOUT_S)
 
         def run(sql):
             ok, result = execute_query_safely(sql, db_path, TIMEOUT_S)
-            return bool(ok), bool(ok and gold_ok and compare_sql_results(result, gold_rows))
+            return bool(ok), bool(ok and compare_sql_results(result, gold[qid][1]))
 
         v1_right = v1[qid]["right"]
         if run(v1[qid]["sql"])[1] != v1_right:
@@ -381,8 +385,9 @@ def main(argv=None) -> dict:
                              for arm in MODEL_ARMS},
               "gen_s": round(sum(g["gen_s"] for g in generations.values()), 1), "meta": meta, "rows": rows}
     text = report_text(report)
+    # The JSON marks the run as finished, so it comes last; a text file without it is left from a stopped run.
+    (out / "report_repair.txt").write_text(text, encoding="utf-8", newline="\n")
     write_new(report_path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-    write_new(out / "report_repair.txt", text)
     print(text)
     if provenance["dirty"]:
         print("NOTE: dirty tree: check numbers only, not results.")
