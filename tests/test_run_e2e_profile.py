@@ -81,6 +81,10 @@ class RunE2EProfileTests(unittest.TestCase):
             del sys.modules[name]
 
     def setUp(self):
+        # No GPU by default, so results match on CUDA machines; the peak memory test patches its own.
+        no_cuda = mock.patch.object(self.e2e, "_torch_cuda", lambda: None)
+        no_cuda.start()
+        self.addCleanup(no_cuda.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
