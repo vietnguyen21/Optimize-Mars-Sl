@@ -52,7 +52,8 @@ INPUT_SHA256 = {
               "candidates": "f14c3e8feff9de2fe251eb7f633f0fe01f65d712957ab89d291150c5e8427269",
               "v1_predictions": "1f6aa93aaa6e3c6534706eec83aea331e5f7e093e2f5130148cbee39f543cd64"},
     "cal_b": {"data": ("8c2a1755", "67d6"), "candidates": ("8a361148", "b3ee"),
-              "v0_predictions": ("1eab69ea", "db80"), "v0f": ("5224da55", "8a4f")},
+              "v0_predictions": ("1eab69ea", "db80"),
+              "v0f": "5224da55fdab1d9a98995154e0e2af228225edfed9b2487956a9c51677098a4f"},
 }
 GATE = {"cal_a": (662, 401), "cal_b": (353, 256)}  # questions, stored right answers
 TEST_QUESTIONS = 362  # cal-A outside cal-A 300

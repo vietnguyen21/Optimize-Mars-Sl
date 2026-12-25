@@ -251,13 +251,13 @@ class RunTest(RepairCase):
         sha = {split: {n: self.rc.sha256_file(p) for n, p in paths.items()} for split, paths in self.paths.items()}
         self.sha_b = sha["cal_b"]
         self.patch(GATE=dict.fromkeys(("cal_a", "cal_b"), (len(questions), sum(right))), INPUT_SHA256={
-            "cal_a": sha["cal_a"], "cal_b": {n: (s[:8], s[-4:]) for n, s in sha["cal_b"].items()}})
+            "cal_a": sha["cal_a"], "cal_b": {n: s if n == "v0f" else (s[:8], s[-4:]) for n, s in sha["cal_b"].items()}})
 
     def run_main(self, split="cal_a", **sha):
         argv = [split, "--out-dir", str(self.out), "--db-dir", str(self.root)]
         for name, path in self.paths[split].items():
             argv += ["--" + name.replace("_", "-"), str(path)]
-            if split == "cal_b":
+            if split == "cal_b" and name != "v0f":
                 argv += [f"--{name.replace('_', '-')}-sha256", sha.get(name, self.sha_b[name])]
         with contextlib.redirect_stdout(io.StringIO()):
             return self.rc.main(argv)
@@ -285,11 +285,11 @@ class RunTest(RepairCase):
     def test_cal_b_refusals(self):
         self.run_main()
         with self.assertRaisesRegex(SystemExit, "must be the full sha256"):
-            self.run_main("cal_b", v0f=self.sha_b["v0f"][:8])
-        wrong = self.sha_b["v0f"]
+            self.run_main("cal_b", data=self.sha_b["data"][:8])
+        wrong = self.sha_b["data"]
         wrong = wrong[:20] + ("0" if wrong[20] != "0" else "1") + wrong[21:]
         with self.assertRaisesRegex(SystemExit, "sha256 .* expected"):
-            self.run_main("cal_b", v0f=wrong)
+            self.run_main("cal_b", data=wrong)
         for key, value in (("code_hash", "c" * 64), ("commit", "c" * 40), ("dirty", True)):
             with patch.object(self, "provenance", dict(self.provenance, **{key: value})), \
                     self.assertRaisesRegex(SystemExit, "another commit or a dirty tree"):
