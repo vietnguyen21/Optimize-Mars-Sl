@@ -102,6 +102,18 @@ class ValueAndDecisionTest(RepairCase):
         self.assertEqual(self.rc.decide("cal_b", 1, {"books": 1})["decision"], "PASS")
         self.assertEqual(self.rc.decide("cal_b", 0, {"books": 0})["decision"], "FAIL")
 
+    def test_real_constants(self):
+        rc = self.rc
+        self.assertEqual((rc.GATE, rc.TEST_QUESTIONS), ({"cal_a": (662, 401), "cal_b": (353, 256)}, 362))
+        self.assertEqual((rc.MIN_NET, rc.MIN_GAIN_DBS, rc.DESIGN_DB), ({"cal_a": 4, "cal_b": 1}, 2, "movie_3"))
+        self.assertEqual(rc.INPUT_SHA256, {
+            "cal_a": {"data": "32554b81d4b650975e8e83ee41eb88c1850d3e5ffe0d2b0620f143c3008e48fe",
+                      "candidates": "f14c3e8feff9de2fe251eb7f633f0fe01f65d712957ab89d291150c5e8427269",
+                      "v1_predictions": "1f6aa93aaa6e3c6534706eec83aea331e5f7e093e2f5130148cbee39f543cd64"},
+            "cal_b": {"data": ("8c2a1755", "67d6"), "candidates": ("8a361148", "b3ee"),
+                      "v0_predictions": ("1eab69ea", "db80"),
+                      "v0f": "5224da55fdab1d9a98995154e0e2af228225edfed9b2487956a9c51677098a4f"}})
+
     def test_no_path_for_bird_dev(self):
         self.assertEqual(set(self.rc.INPUT_SHA256), {"cal_a", "cal_b"})
         for split in self.rc.INPUT_SHA256:
@@ -179,6 +191,10 @@ class ParserTest(RepairCase):
         result = self.repair("SELECT 'Alien' FROM film /* 'Alien' */ WHERE title = 'Alien'")
         self.assertEqual(result["sql"], "SELECT 'Alien' FROM film /* 'Alien' */ WHERE title = 'ALIEN'")
 
+    def test_longer_value_before_a_second_replacement(self):
+        self.assertFixed("SELECT id FROM actor WHERE city = 'straße' OR name = 'weaver'",
+                         ("straße", "STRASSE"), ("weaver", "WEAVER"))
+
     def test_stored_ambiguous_and_non_text(self):
         self.assertKept("SELECT id FROM film WHERE rating = 'pg'", "already stored")
         self.assertKept("SELECT id FROM film WHERE rating = 'Pg'", "several stored values differ only in case")
@@ -209,6 +225,9 @@ class ParserTest(RepairCase):
     def test_parse_errors(self):
         for sql in ("SELECT id FROM film WHERE title = 'Alien", "SELEC 1", "SELECT 1; SELECT 'Alien'"):
             self.assertKept(sql, "parse error")
+        sql = "SELECT id FROM film WHERE title = 'Alien' AND EXISTS ("  # not a SqlglotError
+        self.assertKept(sql, "parse error")
+        self.assertIn("AttributeError", self.repair(sql)["error"])
 
 
 class RunTest(RepairCase):
@@ -292,12 +311,32 @@ class RunTest(RepairCase):
             self.run_main("cal_b", data=wrong)
         for key, value in (("code_hash", "c" * 64), ("commit", "c" * 40), ("dirty", True)):
             with patch.object(self, "provenance", dict(self.provenance, **{key: value})), \
-                    self.assertRaisesRegex(SystemExit, "another commit or a dirty tree"):
+                    self.assertRaisesRegex(SystemExit, "a dirty tree"):
                 self.run_main("cal_b")
         path = self.out / "report_cal_a.json"
         path.write_text(json.dumps(dict(json.loads(path.read_text("utf-8")), decision="NO-GO")), encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, "decision is NO-GO"):
             self.run_main("cal_b")
+
+    def test_dirty_tree_is_refused_before_any_file(self):
+        with patch.object(self, "provenance", dict(self.provenance, dirty=True)), \
+                self.assertRaisesRegex(SystemExit, "cal_a is refused: a dirty tree"):
+            self.run_main()
+        self.assertFalse(self.out.exists())
+
+    def test_other_repaired_file_is_refused(self):
+        self.out.mkdir()
+        path = self.out / "repaired_cal_a.jsonl"
+        path.write_text("{}\n", encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "differs from this run"):
+            self.run_main()
+        self.assertEqual(path.read_text("utf-8"), "{}\n")
+        self.assertFalse((self.out / "report_cal_a.json").exists())
+
+    def test_database_mismatch_stops_scoring(self):
+        item = {"question_id": "retrieval_dev:5", "db_id": "db1", "old_sql": RIGHT, "sql": RIGHT, "changed": False}
+        with self.assertRaisesRegex(SystemExit, "database db1, the data file says db2"):
+            self.rc.score("cal_a", [item], {"retrieval_dev:5": True}, self.paths["cal_a"]["data"], self.root)
 
     def test_lost_answers_count(self):
         self.write_inputs(self.questions[:5] + [("db2", BREAKS)], gold=lambda sql: (

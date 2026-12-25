@@ -126,7 +126,7 @@ def resolve_column(column, schema, cte_names):
 def find_literals(sql, schema) -> list:
     """[(start, end, text, (table, column) or None, reason or None)] of every string literal, in text order.
     Raises ValueError when the SQL cannot be read with certainty."""
-    from sqlglot import errors, exp
+    from sqlglot import exp
     from sqlglot.dialects.sqlite import SQLite
     from sqlglot.tokens import TokenType
 
@@ -148,8 +148,8 @@ def find_literals(sql, schema) -> list:
             for column, literal in pairs:
                 if isinstance(column, exp.Column) and isinstance(literal, exp.Literal) and "start" in literal.meta:
                     columns[literal.meta["start"]] = resolve_column(column, schema, cte_names)
-    except (errors.SqlglotError, RecursionError) as exc:
-        raise ValueError(f"{type(exc).__name__}: {str(exc).splitlines()[0]}") from exc
+    except Exception as exc:  # sqlglot also fails with e.g. AttributeError on truncated SQL
+        raise ValueError(f"{type(exc).__name__}: {str(exc).partition(chr(10))[0]}") from exc
     found = []
     for token in tokens:
         if token.token_type != TokenType.STRING:
@@ -328,6 +328,8 @@ def main(argv=None) -> dict:
     a = p.parse_args(argv)
     split, out = a.split, Path(a.out_dir)
     provenance, report_path = code_provenance(), out / f"report_{split}.json"
+    if provenance["dirty"]:
+        raise SystemExit(f"{split} is refused: a dirty tree; commit or clean it first")
     sqlglot_version = importlib.metadata.version("sqlglot")  # missing: stop here, not in the middle of the run
     if report_path.exists():
         raise SystemExit(f"{report_path} exists: this run is finished and is not repeated")
@@ -361,8 +363,6 @@ def main(argv=None) -> dict:
                        "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, "rows": rows}
     write_new(report_path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print(json.dumps({k: v for k, v in report.items() if k != "rows"}, indent=2, ensure_ascii=False))
-    if provenance["dirty"]:
-        print("NOTE: dirty tree: check numbers only, not results.")
     return report
 
 
