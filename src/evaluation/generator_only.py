@@ -24,6 +24,7 @@ from src.evaluation.metrics import compare_sql_results, execute_query_safely
 
 TIMEOUT_S = 30.0
 CAL_A_SIZE = 662
+CAL_A_SHA256 = "32554b81d4b650975e8e83ee41eb88c1850d3e5ffe0d2b0620f143c3008e48fe"  # retrieval_dev.jsonl
 CAL_A_300_SIZE = 300
 CAL_A_300_SEED = 42
 # QUC s3.3 reference values (computed with Python 3.10 and 3.12).
@@ -89,6 +90,15 @@ def verified_cal_a_300(data_path) -> Tuple[List[int], str]:
     return indices, sha256_file(data_path)
 
 
+def verified_cal_a_662(data_path) -> Tuple[List[int], str]:
+    """All lines of retrieval_dev.jsonl and its sha256; stops if the file differs from the reference."""
+    rows, sha = read_jsonl_lf(data_path), sha256_file(data_path)
+    if len(rows) != CAL_A_SIZE or sha != CAL_A_SHA256:
+        raise ValueError(f"{data_path} is not the reference cal-A file (n={len(rows)}, sha256={sha}); "
+                         "stop and report to the Leader")
+    return list(range(CAL_A_SIZE)), sha
+
+
 # --------------------------------------------------------------------------- schema
 
 def _table_ddls(db_path: str) -> List[Tuple[str, str]]:
@@ -127,6 +137,21 @@ def make_sprime_schema_fn(sprime_tables: Dict[str, List[str]], db_dir: str) -> C
         return sprime_schema(resolve_db(db_dir, row["db_id"]), sprime_tables[row_id])
 
     return schema_fn
+
+
+def gold_tables(sql: str, db_path: str) -> List[str]:
+    """ORACLE: the database tables named in a gold query, for the gold_tables diagnostic only."""
+    import sqlglot
+    from sqlglot import exp
+    tree = sqlglot.parse_one(sql, read="sqlite")
+    in_db = {name.lower(): name for name, _ in _table_ddls(db_path)}
+    ctes = {cte.alias.lower() for cte in tree.find_all(exp.CTE)}
+    named = {table.name.lower() for table in tree.find_all(exp.Table)}
+    unknown = named - set(in_db) - ctes
+    found = sorted(in_db[name] for name in named & set(in_db))
+    if unknown or not found:
+        raise ValueError(f"Gold tables cannot be read for {db_path}: found {found}, unknown {sorted(unknown)}")
+    return found
 
 
 def load_sprime(path) -> Dict[str, List[str]]:

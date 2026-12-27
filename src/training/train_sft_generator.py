@@ -316,7 +316,8 @@ def joint_sft_jepa_loss(model, batch, predictor=None, lambda_jepa=0.0,
     """Genuine CE + stop-gradient latent alignment in one causal forward.
 
     The two-block mask equals the ordinary triangular causal mask: the final
-    prompt anchor (last subtoken of literal [PRED]) cannot see completion tokens.
+    prompt anchor (last subtoken of literal [PRED]; with v2chat, the last token
+    of the assistant header) cannot see completion tokens.
     SQL targets are pooled from completion hidden states and detached. No target
     token is fed into the context anchor, and no vocabulary resize is needed.
     """
@@ -352,6 +353,46 @@ def _optimizer_update(parameters, optimizer, scaler, pending, max_grad_norm=1.0)
     scaler.update()
     optimizer.zero_grad(set_to_none=True)
     return scaler.get_scale() >= old_scale
+
+
+def cosine_warmup_factor(updates, warmup_steps, total_steps):
+    """Factor on the peak rate after `updates` updates; same as transformers.get_cosine_schedule_with_warmup."""
+    if updates < warmup_steps:
+        return updates / warmup_steps
+    progress = (updates - warmup_steps) / (total_steps - warmup_steps)
+    return max(0.0, 0.5 * (1 + math.cos(math.pi * progress)))
+
+
+def steps_per_epoch(examples, batch_size, accumulation):
+    """Optimizer updates of one epoch; the last group may be partial."""
+    return math.ceil(math.ceil(examples / batch_size) / accumulation)
+
+
+def optional_training_kwargs(env):
+    """Trainer kwargs of Notebook 02 that are set only when they differ from the default.
+
+    Every kwarg enters the sync fingerprint, so a default passed explicitly would block old checkpoints."""
+    options = {}
+    rank = int(env.get("LORA_RANK") or 16)
+    if rank != 16:
+        options["lora_rank"] = rank
+    schedule, warmup = env.get("LR_SCHEDULE") or "constant", int(env.get("WARMUP_STEPS") or 0)
+    if schedule != "constant":
+        options.update(lr_schedule=schedule, warmup_steps=warmup)
+    elif warmup:
+        raise ValueError("WARMUP_STEPS needs LR_SCHEDULE=cosine")
+    return options
+
+
+def schedule_contract(lr_schedule, warmup_steps, total_steps):
+    """Resume-contract keys of the schedule; none for the constant rate, as in older checkpoints."""
+    if lr_schedule == "constant":
+        return {}
+    if lr_schedule != "cosine":
+        raise ValueError(f"Unknown lr_schedule {lr_schedule!r}")
+    if not 0 <= warmup_steps < total_steps:
+        raise ValueError("Warm-up must be shorter than the training")
+    return dict(lr_schedule=lr_schedule, warmup_steps=warmup_steps, total_steps=total_steps)
 
 
 def _resolve_resume(resume, output_dir):
@@ -482,7 +523,9 @@ def run_sft_training(
         ExperimentLogger, dataset_fingerprint, save_checkpoint, load_checkpoint,
         selected_prompt_format)
     from src.training.jepa_module import LLM_JEPAPredictor
-    max_steps = int(kwargs.get("max_steps", 100))
+    max_steps = kwargs.get("max_steps", 100)
+    one_epoch = max_steps == "epoch"  # Resolved below, once the kept rows are known.
+    max_steps = 1 if one_epoch else int(max_steps)
     save_steps = int(kwargs.get("save_steps", 50))
     accum = int(kwargs.get("gradient_accumulation_steps", 8))
     max_length = int(kwargs.get("max_length", kwargs.get("max_seq_length", 1024)))
@@ -501,11 +544,17 @@ def run_sft_training(
         source = kwargs.get("model_name_or_path", "meta-llama/Llama-3.2-3B-Instruct")
         model, tokenizer = load_causal_model(source, adapter_path=resume, training=True,
                                             device=device, rank=int(kwargs.get("lora_rank", 16)))
-    collator = CompletionOnlyDataCollator(tokenizer, max_length=max_length, prompt_format=prompt_format)
+    # The chat wrapper is a few tokens longer than the v2 one. The limit is applied to the v2 text, so both
+    # formats train on the same rows.
+    chat = prompt_format == "v2chat"
+    row_rule = CompletionOnlyDataCollator(tokenizer, max_length=max_length) if chat else None
+    collator = CompletionOnlyDataCollator(tokenizer, max_length=max_length + 64 * chat, prompt_format=prompt_format)
     encoded = []
     dropped = 0
     for row in rows:
         try:
+            if row_rule is not None:
+                row_rule.encode_example(row)
             encoded.append(collator.encode_example(row))
         except ValueError as exc:
             if "max_length=" not in str(exc):
@@ -513,6 +562,11 @@ def run_sft_training(
             dropped += 1
     if not encoded:
         raise ValueError("No SFT examples fit max_length; increase it or preprocess the dataset")
+    expected_rows = os.environ.get("SFT_EXPECTED_ROWS")  # Not a kwarg, for the same reason as PROMPT_FORMAT.
+    if expected_rows and int(expected_rows) != len(encoded):
+        raise ValueError(f"{len(encoded)} rows fit max_length, expected {expected_rows}; stop before training")
+    if one_epoch:
+        max_steps = steps_per_epoch(len(encoded), batch_size, accum)
     predictor = (LLM_JEPAPredictor(model.config.hidden_size,
                  intermediate_dim=int(kwargs.get("predictor_dim", 256))).to(device)
                  if lambda_jepa > 0 else None)
@@ -526,13 +580,17 @@ def run_sft_training(
                     seed=seed, lambda_jepa=lambda_jepa, loss_dropout=loss_dropout,
                     learning_rate=learning_rate, predictor_dim=int(kwargs.get("predictor_dim", 256)),
                     prompt_format=prompt_format)
+    schedule = schedule_contract(kwargs.get("lr_schedule", "constant"), int(kwargs.get("warmup_steps", 0)), max_steps)
+    contract.update(schedule)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda updates: cosine_warmup_factor(
+        updates, schedule["warmup_steps"], schedule["total_steps"])) if schedule else None
     logger = ExperimentLogger(output_dir, dict(stage="sft", mode="train", **contract,
         model_source=kwargs.get("model_name_or_path", "meta-llama/Llama-3.2-3B-Instruct"),
         lora_rank=int(kwargs.get("lora_rank", 16)),
-        dropped_overlength=dropped, examples=len(encoded)))
+        max_steps=max_steps, dropped_overlength=dropped, examples=len(encoded)))
     step, first_epoch, first_batch = 0, 0, 0
     if resume:
-        state = load_checkpoint(resume, model, optimizer, scaler=scaler,
+        state = load_checkpoint(resume, model, optimizer, scaler=scaler, scheduler=scheduler,
             expected_extra=dict(kind='sft', dataset_fingerprint=fingerprint, contract=contract))
         extra = state["extra"]
         if extra.get("kind") != "sft" or extra.get("dataset_fingerprint") != fingerprint or extra.get("contract") != contract:
@@ -568,13 +626,17 @@ def run_sft_training(
             if pending == accum or next_batch == len(batches):
                 updated = _optimizer_update(parameters, optimizer, scaler, pending)
                 pending = 0
+                if scheduler is not None:
+                    metrics["learning_rate"] = optimizer.param_groups[0]["lr"]
                 if updated:
                     step += 1
+                    if scheduler is not None:
+                        scheduler.step()  # Only after a real update: the scaler skips some.
                 logger.log(step=step, epoch=epoch, loss=float(loss.detach()),
                            peak_vram_bytes=torch.cuda.max_memory_allocated(device) if str(device).startswith("cuda") else None,
                            optimizer_updated=updated, **metrics)
                 if updated and step % save_steps == 0:
-                    checkpoint = save_checkpoint(output_dir, model, optimizer, step, scaler=scaler,
+                    checkpoint = save_checkpoint(output_dir, model, optimizer, step, scaler=scaler, scheduler=scheduler,
                         tokenizer=tokenizer, extra=_generation_extra("sft", fingerprint,
                         epoch + int(next_batch == len(batches)), 0 if next_batch == len(batches) else next_batch,
                         predictor, contract=contract))
@@ -584,7 +646,7 @@ def run_sft_training(
             break
         next_batch = len(batches)
     if step != last_saved_step:
-        checkpoint = save_checkpoint(output_dir, model, optimizer, step, scaler=scaler,
+        checkpoint = save_checkpoint(output_dir, model, optimizer, step, scaler=scaler, scheduler=scheduler,
             tokenizer=tokenizer, extra=_generation_extra("sft", fingerprint,
             epoch + int(next_batch == len(batches)), 0 if next_batch == len(batches) else next_batch,
                         predictor, contract=contract))

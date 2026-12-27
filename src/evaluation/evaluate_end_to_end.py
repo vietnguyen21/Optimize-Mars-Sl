@@ -295,7 +295,7 @@ def main():
     parser.add_argument('--grounding_model_path')
     parser.add_argument('--num_candidates', type=int, default=8)
     parser.add_argument('--temperature', type=float, default=0.7)
-    parser.add_argument('--prompt_format', choices=['v1', 'v2'], default='v2')
+    parser.add_argument('--prompt_format', choices=['v1', 'v2', 'v2chat'], default='v2')
     parser.add_argument('--limit', type=int)
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--training_data_paths', nargs='*', default=[])

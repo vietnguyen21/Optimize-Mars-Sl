@@ -50,10 +50,11 @@ def seed_everything(seed=42):
     torch.use_deterministic_algorithms(True, warn_only=True)
 
 
-PROMPT_FORMATS = ('v1', 'v2')
+PROMPT_FORMATS = ('v1', 'v2', 'v2chat')
 PROMPT_FORMAT_FILE = 'prompt_format.txt'
 # Only our own delimiters are escaped, so SQL comparisons such as "age < 10" stay readable.
 _PROMPT_TAG = re.compile(r'<(?=\s*/?\s*(?:system|schema|evidence|question|think|answer)\s*/?\s*>)', re.I)
+_CHAT_CONTROL = re.compile(r'<(?=\|\w+\|>)')  # <|im_start|>, <|im_end|>, <|endoftext|>, ...
 
 
 def selected_prompt_format():
@@ -88,6 +89,14 @@ def check_prompt_format(checkpoint, prompt_format):
 def build_prompt(question, schema='', evidence='', prompt_format='v2'):
     if prompt_format not in PROMPT_FORMATS:
         raise ValueError(f'Unknown prompt_format {prompt_format!r}')
+    if prompt_format == 'v2chat':
+        # The v2 text inside Qwen's own chat template, written out because no tokenizer is available here.
+        question, schema, evidence = (_CHAT_CONTROL.sub('&lt;', _PROMPT_TAG.sub('&lt;', str(text or '')))
+                                      for text in (question, schema, evidence))
+        return ('<|im_start|>system\nYou are an expert SQL analyst. Return reasoning in <think> and '
+                'SQLite SQL in <answer> tags.<|im_end|>\n'
+                f'<|im_start|>user\n<schema>{schema}</schema>\n<evidence>{evidence}</evidence>\n'
+                f'<question>{question}</question><|im_end|>\n<|im_start|>assistant\n')
     if prompt_format == 'v2':
         question, schema, evidence = (_PROMPT_TAG.sub('&lt;', str(text or ''))
                                       for text in (question, schema, evidence))
@@ -302,8 +311,15 @@ def load_checkpoint(path, model, optimizer=None, *, scaler=None, scheduler=None,
     return state
 
 
-def load_causal_model(model_name_or_path, adapter_path=None, training=False, device='cuda:0', rank=16):
-    """Load NF4 QLoRA on one T4; never aggregate the two GPUs as shared VRAM."""
+def load_causal_model(model_name_or_path, adapter_path=None, training=False, device='cuda:0', rank=16,
+                      base_weights='nf4'):
+    """Load NF4 QLoRA on one T4; never aggregate the two GPUs as shared VRAM.
+
+    base_weights='fp16' skips the 4-bit quantization (evaluation on CUDA only)."""
+    if base_weights not in ('nf4', 'fp16'):
+        raise ValueError(f'Unknown base_weights {base_weights!r}')
+    if base_weights == 'fp16' and (training or not str(device).startswith('cuda')):
+        raise ValueError('base_weights=fp16 is for evaluation on CUDA only')
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
     from peft import PeftConfig, PeftModel, LoraConfig, get_peft_model, prepare_model_for_kbit_training
@@ -332,6 +348,7 @@ def load_causal_model(model_name_or_path, adapter_path=None, training=False, dev
                    torch_dtype=torch.float16 if use_cuda else torch.float32)
     if use_cuda:
         options['device_map'] = {'': device}
+    if use_cuda and base_weights == 'nf4':
         options['quantization_config'] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4',
             bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float16)
     model = AutoModelForCausalLM.from_pretrained(model_name_or_path, **options, **base_options)

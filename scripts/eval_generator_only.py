@@ -1,11 +1,14 @@
-"""Run one generator-only baseline (B0-B5) on cal-A 300, cal-B (353), or BIRD-dev via NB05 S5.4.
+"""Run one generator-only baseline (B0-B5) on cal-A 300, cal-A 662, cal-B (353), or BIRD-dev via NB05 S5.4.
 
 B0  python scripts/eval_generator_only.py --run-dir <Drive>/runs/m5-eval-b0-seed42 --baseline b0 \\
         --checkpoint Qwen/Qwen2.5-Coder-3B-Instruct --schema-mode full --data-dir <Drive>/data
 B1  ... --baseline b1 --checkpoint Qwen/Qwen2.5-Coder-3B-Instruct --schema-mode sprime --sprime-file <s_prime_cal_a.jsonl>
 B2  ... --baseline b2 --checkpoint <SFT100> --schema-mode sprime --sprime-file <s_prime_cal_a.jsonl> --prompt-format v1
 
-Results go to <run-dir>/{cal_a300,cal_b,bird_dev}/{full,sprime}/ (QUC U4). Rerunning the same command resumes.
+Diagnostics on cal-A 300: --base-weights fp16 loads the base without 4-bit quantization; --schema-mode
+gold_tables shows only the tables of the gold query (ORACLE upper bound, never a system result).
+
+Results go to <run-dir>/{cal_a300,cal_a662,cal_b,bird_dev}/{full,sprime,gold_tables}[_fp16]/ (QUC U4). Rerunning the same command resumes.
 BIRD-dev (--split bird_dev) is restricted to the S5.4 cell of notebooks/05_end_to_end_evaluation.ipynb.
 Provenance (commit, dirty, code_hash) is written to launch-<stamp>.json like run_stage; a number from a
 dirty tree or from work/ code is a check number, not a main number (QUC s2.4 item 4).
@@ -13,6 +16,7 @@ dirty tree or from work/ code is a check number, not a main number (QUC s2.4 ite
 import argparse
 import json
 import os
+import platform
 import re
 import sys
 import time
@@ -25,9 +29,11 @@ if REPO_ROOT not in sys.path:
 
 from scripts.colab.run_stage import (DEFAULT_GENERATOR, LOCAL_DB_DIR, code_provenance,  # noqa: E402
                                      ensure_databases)
-from src.evaluation.generator_only import (evaluate_generator_only, full_schema,  # noqa: E402
+from src.evaluation.generator_only import (evaluate_generator_only, full_schema, gold_tables,  # noqa: E402
                                            make_hf_generate_fn, make_sprime_schema_fn,
-                                           read_jsonl_lf, sha256_file, verified_cal_a_300)
+                                           read_jsonl_lf, sha256_file, verified_cal_a_300,
+                                           verified_cal_a_662)
+from src.training.runtime import PROMPT_FORMATS, resolve_db  # noqa: E402
 
 BIRD_DEV_SIZE = 1534
 BIRD_DEV_NUM_DBS = 11
@@ -157,6 +163,12 @@ def check_train_eval_no_overlap(
                 )
 
 
+def adapter_rank(checkpoint: str) -> Optional[int]:
+    """LoRA rank recorded with the adapter; None for a base model."""
+    config = Path(checkpoint) / "adapter_config.json"
+    return json.loads(config.read_text(encoding="utf-8"))["r"] if config.is_file() else None
+
+
 def run_eval_generator_only(
     args: argparse.Namespace,
     generate_fn: Optional[Callable[[str, str, str], Dict[str, Any]]] = None,
@@ -166,6 +178,8 @@ def run_eval_generator_only(
 ) -> Dict[str, Any]:
     if args.schema_mode == "sprime" and not args.sprime_file:
         raise SystemExit("--sprime-file is required for --schema-mode sprime")
+    if args.schema_mode == "gold_tables" and args.split != "cal_a300":
+        raise SystemExit("--schema-mode gold_tables is an oracle: it is allowed on --split cal_a300 only")
 
     if args.baseline in CHECKPOINT_REQUIRED_BASELINES:
         if not args.checkpoint or not str(args.checkpoint).strip() or args.checkpoint == DEFAULT_GENERATOR:
@@ -192,7 +206,7 @@ def run_eval_generator_only(
     run_dir = Path(args.run_dir)
     # A --limit smoke check never shares a folder with the real run (its meta would block resuming it).
     split_dir = "smoke_limit" if args.limit else args.split
-    out_dir = run_dir / split_dir / args.schema_mode
+    out_dir = run_dir / split_dir / (args.schema_mode + ("_fp16" if args.base_weights == "fp16" else ""))
     provenance = code_provenance()
     partial = out_dir / "generations.partial.jsonl"
     launches = sorted(run_dir.glob("launch-*.json"))
@@ -233,7 +247,8 @@ def run_eval_generator_only(
         sha_key = "cal_b_sha256"
     else:
         data_path = Path(args.data_dir) / "retrieval_dev.jsonl"
-        indices, data_sha = verified_cal_a_300(data_path)  # stops if the sample or file differs from QUC s3.3
+        verified = verified_cal_a_662 if args.split == "cal_a662" else verified_cal_a_300
+        indices, data_sha = verified(data_path)  # stops if the sample or file differs from QUC s3.3
         all_rows = read_jsonl_lf(data_path)
         eval_indices = indices[:args.limit] if args.limit is not None else indices
         eval_rows = [all_rows[i] for i in eval_indices]
@@ -255,23 +270,36 @@ def run_eval_generator_only(
     if args.schema_mode == "sprime":
         assert sprime_tables is not None
         schema_fn = make_sprime_schema_fn(sprime_tables, args.db_dir)
+    elif args.schema_mode == "gold_tables":  # The only place where gold reaches the prompt; cal-A 300 only.
+        schema_fn = make_sprime_schema_fn(
+            {f"{data_path.stem}:{i}": gold_tables(row.get("SQL") or row["sql"], resolve_db(args.db_dir, row["db_id"]))
+             for i, row in zip(eval_indices, eval_rows)}, args.db_dir)
     else:
         schema_fn = lambda row, row_id: full_schema(row, args.db_dir)  # noqa: E731
 
     gpu: Optional[str] = None
+    torch_version: Optional[str] = None
+    dtype: Optional[str] = None
     if generate_fn is None:
         import torch
         device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-        model, tokenizer = load_causal_model(checkpoint, training=False, device=device)
+        model, tokenizer = load_causal_model(checkpoint, training=False, device=device,
+                                              base_weights=args.base_weights)
         generate_fn = make_hf_generate_fn(model, tokenizer, args.prompt_format,
                                           args.max_prompt_length, args.max_new_tokens)
         gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+        torch_version = torch.__version__
+        # load_causal_model quantizes on CUDA only; float16 is the compute type of both variants there.
+        dtype = args.base_weights if str(device).startswith("cuda") else "float32"
 
     meta = {"baseline": args.baseline, "split": args.split, "checkpoint": checkpoint,
             "commit": provenance["commit"], "seed": args.seed, "prompt_format": args.prompt_format, "gpu": gpu,
             "schema_mode": args.schema_mode, "max_prompt_length": args.max_prompt_length,
             "max_new_tokens": args.max_new_tokens, "decoding": "greedy",
-            sha_key: data_sha, "sprime_file": args.sprime_file}
+            sha_key: data_sha, "sprime_file": args.sprime_file,
+            "oracle": args.schema_mode == "gold_tables", "dtype": dtype, "lora_rank": adapter_rank(checkpoint),
+            "torch": torch_version, "runtime": {"python": platform.python_version(),
+                                                "colab_release": os.environ.get("COLAB_RELEASE_TAG")}}
     metrics = evaluate_generator_only(str(data_path), indices, args.db_dir, generate_fn, schema_fn,
                                       str(out_dir), meta, limit=args.limit)
     print(json.dumps(metrics, indent=2))
@@ -284,19 +312,22 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run-dir", required=True, help="runs/<run_id> assigned by the Leader (U27)")
     parser.add_argument("--baseline", required=True, choices=["b0", "b1", "b2", "b3", "b4", "b5"])
-    parser.add_argument("--split", choices=["cal_a300", "cal_b", "bird_dev"], default="cal_a300",
+    parser.add_argument("--split", choices=["cal_a300", "cal_a662", "cal_b", "bird_dev"], default="cal_a300",
                         help="Evaluation split (default: cal_a300; bird_dev requires NB05 S5.4)")
     parser.add_argument("--checkpoint", default=None,
                         help="base model id or adapter folder (required for b2-b5; defaults to base generator for b0-b1)")
-    parser.add_argument("--schema-mode", required=True, choices=["full", "sprime"])
+    parser.add_argument("--schema-mode", required=True, choices=["full", "sprime", "gold_tables"],
+                        help="gold_tables: ORACLE diagnostic, cal_a300 only")
     parser.add_argument("--sprime-file", help="s_prime_<split>.jsonl from S1 (required for sprime)")
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--db-dir", default=LOCAL_DB_DIR)
     parser.add_argument("--train-data", nargs="+", default=None,
                         help="Train JSONL path(s) for overlap check (required for bird_dev; missing files raise error)")
-    parser.add_argument("--prompt-format", choices=["v1", "v2"], default="v2")
+    parser.add_argument("--prompt-format", choices=PROMPT_FORMATS, default="v2")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None, help="override device (default: cuda:0 if available else cpu)")
+    parser.add_argument("--base-weights", choices=["nf4", "fp16"], default="nf4",
+                        help="fp16: no 4-bit quantization of the base model (GPU only)")
     parser.add_argument("--max-prompt-length", type=int, default=2048)
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--limit", type=int, help="first N questions (smoke check only; forbidden on bird_dev)")
