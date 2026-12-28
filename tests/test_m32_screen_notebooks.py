@@ -84,7 +84,8 @@ class ScreenNotebookChecks:
         self.assertNotRegex(raw.lower(), r"bird.?dev|test\.jsonl|[\w.]+@[\w.]+|hf_|token|m32-check20|m32-control")
         self.assertEqual(set(re.findall(r"m32-([a-z0-9]+)-seed42", raw)), {self.screen})
         text = "".join(notebook["cells"][0]["source"])
-        for part in ("20 phút", "2026.07", "T4", "DỪNG", "HOÀN TẤT", "20 bước đạt"):
+        for part in ("20 phút", "2026.07", "T4", "DỪNG", "HOÀN TẤT", "20 bước đạt",
+                     "Exception ignored in atexit callback", "watch_fd_thread", "STAGE_SFT_DONE"):
             self.assertIn(part, text)
 
     def test_shared_cells_equal_the_t97_notebook(self):
