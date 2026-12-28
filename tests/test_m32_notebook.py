@@ -15,10 +15,11 @@ import types
 import unittest
 from unittest.mock import patch
 
+from scripts.colab import run_screen as rs
 from src.training import run_owner
 
 NOTEBOOK = Path(__file__).resolve().parents[1] / "notebooks" / "colab" / "M32_TINH_DOI_CHUNG.ipynb"
-COMMIT = "1fde264a2fe5db230ace1cd59a5f367471ed9f3a"
+COMMIT = "c67c57e16ccb4139f7dba04b5c357afdc5f4201b"
 URL = "https://github.com/vietnguyen21/Optimize-Mars-Sl.git"
 RELEASE = "release-colab-external-images_20260715-060047_RC00"
 # Real process: it notes its arguments, prints what the test planned and exits with the planned code.
@@ -254,12 +255,13 @@ class RunAllTests(unittest.TestCase):
         owner = folder / "owner.json"
         environment = {run_owner.ENV: json.dumps(dict(launch="mine", folders=[str(folder)]))}
         for content in (dict(session="s", launch="other", heartbeat=time.time()),  # A newer launch.
-                        dict(session="s", launch="mine", heartbeat=0), "torn"):  # Silent for long; unreadable.
+                        dict(session="s", launch="mine", heartbeat=0), "torn",  # Silent for long; unreadable.
+                        dict(session="s", launch="mine", heartbeat=time.time(), released=True)):
             owner.write_text(json.dumps(content))
             with patch.dict(os.environ, environment), self.assertRaises(run_owner.OwnershipLost) as error:
-                run_owner.check_owner(attempts=1)
+                run_owner.check_owner(wait_s=0)
             lost.append(str(error.exception))
-        self.assertEqual(len({text[:25] for text in lost}), 3, lost)
+        self.assertEqual(len({text[:25] for text in lost}), 4, lost)
         for text in lost:
             for line in (f"src.training.run_owner.OwnershipLost: {text}", f"\x1b[0;31mOwnershipLost\x1b[0m: {text}"):
                 with self.subTest(line):
@@ -267,6 +269,64 @@ class RunAllTests(unittest.TestCase):
                     self.assertStopped(output, "tắt máy này.*chờ 20 phút, rồi Run all lại")
         output = self.run_all(dict(PASS, check20=[f"heartbeat: {lost[2]}\nCUDA out of memory", 1]))[1]
         self.assertStopped(output, "gửi Leader")
+
+    def check20_answer(self, resumed_loss):
+        """Final text and exit code of the real run_check20 on a log whose resumed launch has these losses."""
+        launches = [{10: 0.5, 11: 0.4, 12: 0.3}, {**resumed_loss, 20: 0.1}]
+        log = [row for losses in launches for row in (
+            dict(event="config", config=dict(examples=6697, dropped_overlength=942)),
+            *(dict(step=step, loss=loss, optimizer_updated=True) for step, loss in losses.items()))]
+        out = io.StringIO()
+        with patch.multiple(rs, claim_run=lambda *a: contextlib.nullcontext(), read_metrics=lambda out: log,
+                            finished_checkpoint=lambda *a: Path("checkpoint-20")), contextlib.redirect_stdout(out):
+            try:
+                rs.run_check20(rs.screen_config("check20"), self.work / "none", {"commit": "c", "code_hash": "h"},
+                               lambda *a: None)
+            except SystemExit as exc:
+                return [str(exc), 1]
+        return [out.getvalue().strip(), 0]
+
+    def test_the_real_check20_endings(self):
+        for resumed, start, passed, pattern in (({11: 0.4, 12: 0.3}, "CHECK20_OK m3-m32-check20-seed42: ", 5, None),
+                                                ({11: 0.4, 12: 0.9}, "CHECK20_FAILED: loss", 2, "không xoá gì.*gửi Leader"),
+                                                ({11: 0.4}, "CHECK20_INCOMPLETE: ", 2, "Bấm Run all lại.*hai lần .*gửi Leader")):
+            with self.subTest(start):
+                answer = self.check20_answer(resumed)
+                self.assertTrue(answer[0].startswith(start) or f"\n{start}" in answer[0], answer)
+                if pattern is None:
+                    self.assertIn("loss before / after the resume: step 11 0.400000 / 0.400000", answer[0])
+                    self.write_results()
+                result = self.run_all(dict(PASS, check20=answer))
+                self.assertEqual(result[0], passed, result[1])
+                if pattern:
+                    self.assertStopped(result[1], pattern)
+
+    def test_an_unreadable_drive_asks_for_run_all_again(self):
+        text = str(rs.drive_unreadable(Path("checkpoint-10"), OSError(5, "Input/output error")))
+        for screen, passed in (("check20", 2), ("control", 3)):
+            result = self.run_all(dict(PASS, **{screen: [text, 1]}))
+            self.assertEqual(result[0], passed)
+            self.assertStopped(result[1], "Bấm Run all lại, không cần chờ")
+
+    def test_folders_set_aside_change_neither_report_nor_progress(self):
+        def report_and_progress():
+            output, ticks, out = self.run_all()[1], iter([False, True]), io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.namespace["watch"]("control", 838, types.SimpleNamespace(wait=lambda seconds: next(ticks)))
+            return output, out.getvalue()
+        self.write_results()
+        train = self.root / "runs" / "m3-m32-control-seed42" / "train" / "sft_jepa_3b"
+        sprime = self.root / "runs" / "m5-eval-m32-control-seed42" / "cal_a662" / "sprime"
+        before = report_and_progress()
+        self.assertIn("300 câu đúng / 662", before[0])
+        for path in (train / "checkpoint-800", sprime):
+            for label in ("damaged", "replaced"):
+                aside = path.with_name(f".{label}-{path.name}-20261229T010203Z")
+                aside.mkdir()
+                for name in ("metrics.jsonl", "predictions.jsonl", "generations.partial.jsonl", "launch-20250101-000000.json"):
+                    (aside / name).write_text('{"ex": true, "step": 5, "peak_vram_bytes": 99999999999}\n')
+        (sprime / ".damaged-predictions.jsonl-20261229T010203Z").write_text('{"ex": true}\n')
+        self.assertEqual(report_and_progress(), before)
 
     def test_another_commit_in_a_clean_clone_is_refused(self):
         self.run_all(dict(PASS, check20=["cut", 1]))
