@@ -1,10 +1,12 @@
-"""T99: the run-all notebooks of three screens, run with the fake run_screen.py of the T97 test (no Colab, no GPU)."""
+"""T99: the run-all notebooks of four screens, run with the fake run_screen.py of the T97 test (no Colab, no GPU)."""
 import ast
 import contextlib
 import io
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import types
 import unittest
@@ -12,22 +14,32 @@ from unittest.mock import patch
 
 from scripts.colab import run_screen as rs
 from tests import test_m32_notebook as t97
+from tests.test_screens import save_valid_checkpoint, tree, write_results
 
 FOLDER = t97.NOTEBOOK.parent
-NOTEBOOKS = {"cosine": "M32_THANH_COSINE.ipynb", "rank64": "M32_DUC_RANK64.ipynb", "chat": "M32_HOANG_CHAT.ipynb"}
+NOTEBOOKS = {"cosine": "M32_THANH_COSINE.ipynb", "rank64": "M32_DUC_RANK64.ipynb", "chat": "M32_HOANG_CHAT.ipynb",
+             "epoch2": "M32_DUC_EPOCH2.ipynb"}
 GB = 2**30
 # The only lines a shared cell may have on top of the T97 notebook.
 EXTRA = {
     "cosine": ("rates = [", "rate = f'", "Learning rate lớn nhất / cuối: {rate}"),
     "rank64": ("if any(re.search(r'CUDA (error: )?out of memory'", "stop(f'hết bộ nhớ GPU ở m3-m32-{screen}-seed42: "),
     "chat": (),
+    "epoch2": (),
 }
+# One more cell before the run cell: the name it passes and its first line.
+OWN_CELL = {"rank64": ("disk", "# 3. Free space"), "epoch2": ("control", "# 3. The control must be finished")}
 
 
 def shared_cells(name):
     """Machine, code, run and report cell of the T97 notebook, rewritten for a screen that has no check20."""
     machine, code, check20, control, report = t97.code_cells()
-    disk = name == "rank64"  # One more cell, before the run cell.
+    own, steps = OWN_CELL.get(name), rs.screen_config(name)["max_steps"]
+    more = bool(own)
+    # epoch2 counts its steps from the 838 of the control.
+    progress = [("{done[-1] if done else 0}", "{done[-1] if done else 838}")] if name == "epoch2" else []
+    total = [("{end.get('optimizer_steps', FILL)}",
+              "{end.get('optimizer_steps', FILL)} (tính cả 838 bước của bản đối chứng)")] if name == "epoch2" else []
 
     def rewrite(source, *pairs):
         for old, new in pairs:
@@ -40,19 +52,22 @@ def shared_cells(name):
     return [
         rewrite(machine, ("m3-m32-check20-seed42, rồi ", "")),
         code,
-        rewrite(helpers, ("# 3. The 20-step check", f"# {3 + disk}. The {name} screen: training, then cal-A 662"),
-                ("log thiếu bước cần so, hoặc Drive", "Drive"), *[("need('code')", "need('disk')")] * disk)
-        + f"run('{name}', 838, 'SCREEN_DONE {name}')\nprint('\\nĐã train và chấm xong lần thử {name}. Chờ ô cuối.')",
-        rewrite(report, ("# 5. ", f"# {4 + disk}. "), ("need('control')", f"need('{name}')")),
+        rewrite(helpers, ("# 3. The 20-step check", f"# {3 + more}. The {name} screen: training, then cal-A 662"),
+                ("log thiếu bước cần so, hoặc Drive", "Drive"), *progress,
+                *([("need('code')", f"need('{own[0]}')")] if own else []))
+        + f"run('{name}', {steps}, 'SCREEN_DONE {name}')\nprint('\\nĐã train và chấm xong lần thử {name}. Chờ ô cuối.')",
+        rewrite(report, ("# 5. ", f"# {4 + more}. "), ("need('control')", f"need('{name}')"), *total),
     ]
 
 
 class ScreenNotebookChecks:
     """Every test of this class runs once per notebook."""
+    ready = "20 bước đạt"  # The news the member waits for.
+
     def setUp(self):
         self.notebook = FOLDER / NOTEBOOKS[self.screen]
         self.plan = {self.screen: [f"SCREEN_DONE {self.screen} results", 0]}
-        self.cell_count = 4 + (self.screen == "rank64")
+        self.cell_count = 4 + (self.screen in OWN_CELL)
         self.auth = types.SimpleNamespace(authenticate_user=lambda: None)
         self.quota = dict(limit=str(15 * GB), usage="0", usageInDrive="0")
         super().setUp()
@@ -84,14 +99,14 @@ class ScreenNotebookChecks:
         self.assertNotRegex(raw.lower(), r"bird.?dev|test\.jsonl|[\w.]+@[\w.]+|hf_|token|m32-check20|m32-control")
         self.assertEqual(set(re.findall(r"m32-([a-z0-9]+)-seed42", raw)), {self.screen})
         text = "".join(notebook["cells"][0]["source"])
-        for part in ("20 phút", "2026.07", "T4", "DỪNG", "HOÀN TẤT", "20 bước đạt",
+        for part in ("20 phút", "2026.07", "T4", "DỪNG", "HOÀN TẤT", self.ready,
                      "Exception ignored in atexit callback", "watch_fd_thread", "STAGE_SFT_DONE"):
             self.assertIn(part, text)
 
     def test_shared_cells_equal_the_t97_notebook(self):
         cells, extra = t97.code_cells(self.notebook), list(EXTRA[self.screen])
-        if self.screen == "rank64":
-            self.assertTrue(cells.pop(2).startswith("# 3. Free space"))
+        if self.screen in OWN_CELL:
+            self.assertTrue(cells.pop(2).startswith(OWN_CELL[self.screen][1]))
         for cell, shared in zip(cells, shared_cells(self.screen), strict=True):
             kept = []
             for line in cell.split("\n"):
@@ -129,6 +144,7 @@ class ScreenNotebookChecks:
     def test_the_real_final_line_is_the_one_expected(self):
         out = io.StringIO()
         with patch.multiple(rs, claim_run=lambda *a: contextlib.nullcontext(), finished_checkpoint=lambda *a: Path("c"),
+                            control_checkpoint=lambda *a: Path("c"),
                             evaluate_checkpoint=lambda *a: Path("results")), contextlib.redirect_stdout(out):
             rs.run_screen(self.screen, rs.screen_config(self.screen), self.work, dict(commit="c", code_hash="h"), None, None)
         self.write_results()
@@ -234,6 +250,137 @@ class Rank64Tests(ScreenNotebookChecks, t97.NotebookHarness):
             passed, output = self.run_all(dict(rank64=[f"{line}\nSTAGE_SFT_FAILED", 1]))
             self.assertEqual(passed, 3)
             self.assertStopped(output, "báo Leader, không đổi rank")
+
+
+class Epoch2Tests(ScreenNotebookChecks, t97.NotebookHarness):
+    """The clone holds the real modules, so the check of the control is the one of run_screen.py; only its main is fake."""
+    screen, ready = "epoch2", "Tình đã báo bản đối chứng"
+    code = {name: (t97.NOTEBOOK.parents[2] / name).read_text("utf-8") for name in (
+        ".gitignore", "scripts/colab/run_screen.py", "scripts/colab/run_stage.py", "src/__init__.py",
+        "src/training/__init__.py", "src/training/checkpoint_sync.py", "src/training/run_owner.py")}
+    code["scripts/colab/run_screen.py"] = "\n    ".join(
+        ["if __name__ == '__main__':", *t97.FAKE_RUNNER.splitlines()]) + "\n" + code["scripts/colab/run_screen.py"]
+
+    def setUp(self):
+        super().setUp()
+        same = self.work / "same"  # A clone, because a checkout can change the line ends that the code hash covers.
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(same)], check=True)
+        self.provenance = dict(rs.code_provenance(same), commit=self.commit)
+        self.control = self.root / "runs" / "m3-m32-control-seed42"
+        self.finish(self.root, "control", 838)
+        self.trace()
+
+    def finish(self, root, name, steps):
+        save_valid_checkpoint(rs.training_dir(root, name), steps)
+        with (rs.training_dir(root, name) / "metrics.jsonl").open("a") as f:
+            f.write(json.dumps(dict(event="finished", optimizer_steps=steps)) + "\n")
+
+    def trace(self, **changes):
+        record = rs.launch_record("control", rs.screen_config("control"), self.provenance)
+        (self.control / "screen.json").write_text(json.dumps(dict(record, **changes)))
+
+    def assertRefused(self, pattern):
+        before = tree(self.root)
+        passed, output = self.run_all()
+        self.assertEqual((passed, self.calls(), tree(self.root)), (2, [], before), output)
+        self.assertStopped(output, "bản đối chứng của Tình.*chưa train gì.*" + pattern)
+        self.assertStopped(self.run_all(start=3)[1], "ô phía trên chưa đạt")
+
+    def test_a_control_that_is_not_finished_tells_to_wait(self):
+        out = rs.training_dir(self.root, "control")
+        wait = "Chờ Tình báo .*Run all lại"
+        (out / "checkpoint-838" / "training_state.pt").write_text("tor")  # Damaged.
+        self.assertRefused(wait)
+        (out / "checkpoint-838" / "COMPLETE").unlink()
+        self.assertRefused(wait)
+        shutil.rmtree(out)  # Cut after a save.
+        save_valid_checkpoint(out, 800)
+        (out / "metrics.jsonl").write_text('{"step": 838}\n')
+        self.assertRefused(wait)
+        shutil.rmtree(self.root / "runs")  # Never started.
+        self.assertRefused(wait)
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_a_control_of_other_code_is_refused(self):
+        for changes in (dict(commit="c" * 40), dict(code_hash="h"),
+                        dict(config=dict(rs.screen_config("control"), lora_rank=8))):
+            with self.subTest(changes):
+                self.trace(**changes)
+                self.assertRefused("gửi Leader và chờ")
+        (self.control / "screen.json").write_text("{torn")
+        self.assertRefused("Run all lại một lần")
+        (self.control / "screen.json").unlink()
+        self.assertRefused("gửi Leader và chờ")
+
+    def test_an_unreadable_control_asks_for_run_all_again(self):
+        real, text = subprocess.run, str(rs.drive_unreadable(Path("checkpoint-838"), OSError(5, "Input/output error")))
+
+        def run(command, **kwargs):
+            return subprocess.CompletedProcess(command, 1, "", text) if "-c" in command else real(command, **kwargs)
+        with patch("subprocess.run", run):
+            self.assertRefused("Run all lại một lần")
+
+    def test_the_check_needs_no_installed_package(self):
+        # -S hides site-packages: the pinned packages are installed later, by run_screen.py.
+        self.write_results()
+        real, isolated = subprocess.run, []
+
+        def run(command, **kwargs):
+            if "-c" in command:
+                isolated.append(command)
+                command = [command[0], "-S", *command[1:]]
+            return real(command, **kwargs)
+        with patch("subprocess.run", run):
+            passed, output = self.run_all()
+        self.assertEqual((passed, len(isolated)), (5, 1), output)
+        self.assertIn("CONTROL_OK", output)
+
+    def test_fresh_start_resume_and_finished(self):
+        """The output of the real run_screen, in a copy of the folder, goes through the notebook."""
+        drive, before, seen = self.work / "copy", tree(self.control), []
+        shutil.copytree(self.root, drive)
+
+        def answer(train, evaluate=None):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                try:
+                    rs.run_screen("epoch2", rs.screen_config("epoch2"), drive, self.provenance, train, evaluate)
+                except RuntimeError as cut:
+                    return [f"{out.getvalue()}RuntimeError: {cut}", 1]
+            return [out.getvalue(), 0]
+
+        def cut(run_id, env):
+            seen.append((run_id, env["MAX_STEPS"], env.get("RESUME_FROM_CHECKPOINT")))
+            save_valid_checkpoint(rs.training_dir(drive, "epoch2"), 900)
+            raise RuntimeError("cut")
+
+        def rest(run_id, env):
+            seen.append((run_id, env["MAX_STEPS"], env.get("RESUME_FROM_CHECKPOINT")))
+            self.finish(drive, "epoch2", 1676)
+        answers = [answer(cut), answer(rest, lambda args: write_results(Path(args[1], "cal_a662", "sprime"))), answer(None)]
+        source = rs.training_dir(drive, "control") / "checkpoint-838"
+        self.assertEqual(seen, [("m3-m32-epoch2-seed42", "1676", str(source)), ("m3-m32-epoch2-seed42", "1676", None)])
+        self.write_results()
+        for real, passed, text in zip(answers, (3, 5, 5), (f"training, from {source}", "resuming the newest checkpoint",
+                                                          "SCREEN_DONE epoch2"), strict=True):
+            result = self.run_all(dict(epoch2=real))
+            self.assertEqual(result[0], passed, result[1])
+            self.assertIn(text, result[1])
+        self.assertNotIn("training", answers[2][0])
+        self.assertIn("Số bước đã train: 837 (tính cả 838 bước của bản đối chứng)\n", result[1])
+        self.assertEqual((tree(self.control), tree(drive / "runs" / self.control.name)), (before, before))
+
+    def test_progress_counts_from_the_control(self):
+        self.write_results()
+        self.run_all()
+        log, lines = rs.training_dir(self.root, "epoch2") / "metrics.jsonl", []
+        for rows in ("", '{"event": "config"}\n', '{"event": "config"}\n{"step": 839}\n{"step": 8'):
+            log.write_text(rows)
+            ticks, out = iter([False, True]), io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.namespace["watch"]("epoch2", 1676, types.SimpleNamespace(wait=lambda seconds: next(ticks)))
+            lines.append(re.search(r"bước \d+/\d+", out.getvalue())[0])
+        self.assertEqual(lines, ["bước 838/1676", "bước 838/1676", "bước 839/1676"])
 
 
 if __name__ == "__main__":

@@ -67,6 +67,7 @@ class NotebookFileTests(unittest.TestCase):
 class NotebookHarness(unittest.TestCase):
     """Runs a notebook without Colab; also used for the screen notebooks (test_m32_screen_notebooks.py)."""
     notebook, screen, plan, auth = NOTEBOOK, "control", PASS, None
+    code = {"scripts/colab/run_screen.py": FAKE_RUNNER}  # Files of the cloned repository.
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # Windows: git objects are read-only.
@@ -77,8 +78,9 @@ class NotebookHarness(unittest.TestCase):
         self.repo = self.work / "content" / "Optimize-Mars-Sl"
         (self.root / "data").mkdir(parents=True)
         origin = self.work / "origin"
-        (origin / "scripts" / "colab").mkdir(parents=True)
-        (origin / "scripts" / "colab" / "run_screen.py").write_text(FAKE_RUNNER)
+        for name, text in self.code.items():
+            (origin / name).parent.mkdir(parents=True, exist_ok=True)
+            (origin / name).write_text(text, "utf-8")
 
         def git(*args):
             identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
