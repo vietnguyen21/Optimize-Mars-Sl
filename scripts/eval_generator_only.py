@@ -7,8 +7,10 @@ B2  ... --baseline b2 --checkpoint <SFT100> --schema-mode sprime --sprime-file <
 
 Diagnostics on cal-A 300: --base-weights fp16 loads the base without 4-bit quantization; --schema-mode
 gold_tables shows only the tables of the gold query (ORACLE upper bound, never a system result).
+--schema-mode sprime_rich (M32 `schema` screen): the tables of S' with column descriptions, values and join keys; needs
+the BIRD folders unpacked under --bird-root.
 
-Results go to <run-dir>/{cal_a300,cal_a662,cal_b,bird_dev}/{full,sprime,gold_tables}[_fp16]/ (QUC U4). Rerunning the same command resumes.
+Results go to <run-dir>/{cal_a300,cal_a662,cal_b,bird_dev}/{full,sprime,sprime_rich,gold_tables}[_fp16]/ (QUC U4). Rerunning the same command resumes.
 BIRD-dev (--split bird_dev) is restricted to the S5.4 cell of notebooks/05_end_to_end_evaluation.ipynb.
 Provenance (commit, dirty, code_hash) is written to launch-<stamp>.json like run_stage; a number from a
 dirty tree or from work/ code is a check number, not a main number (QUC s2.4 item 4).
@@ -27,13 +29,13 @@ REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from scripts.colab.run_stage import (DEFAULT_GENERATOR, LOCAL_DB_DIR, code_provenance,  # noqa: E402
+from scripts.colab.run_stage import (DEFAULT_GENERATOR, LOCAL_BIRD_ROOT, LOCAL_DB_DIR, code_provenance,  # noqa: E402
                                      ensure_databases)
 from src.evaluation.generator_only import (evaluate_generator_only, full_schema, gold_tables,  # noqa: E402
-                                           make_hf_generate_fn, make_sprime_schema_fn,
+                                           make_hf_generate_fn, make_rich_schema_fn, make_sprime_schema_fn,
                                            read_jsonl_lf, sha256_file, verified_cal_a_300,
                                            verified_cal_a_662)
-from src.training.runtime import PROMPT_FORMATS, resolve_db  # noqa: E402
+from src.training.runtime import PROMPT_FORMATS, build_prompt, resolve_db  # noqa: E402
 
 BIRD_DEV_SIZE = 1534
 BIRD_DEV_NUM_DBS = 11
@@ -175,9 +177,11 @@ def run_eval_generator_only(
     expected_bird_dev_n: int = BIRD_DEV_SIZE,
     expected_bird_dev_dbs: int = BIRD_DEV_NUM_DBS,
     expected_cal_b_n: int = CAL_B_SIZE,
+    tokenizer: Any = None,
 ) -> Dict[str, Any]:
-    if args.schema_mode == "sprime" and not args.sprime_file:
-        raise SystemExit("--sprime-file is required for --schema-mode sprime")
+    """generate_fn replaces the model; sprime_rich then also needs `tokenizer`, to measure the prompts."""
+    if args.schema_mode in ("sprime", "sprime_rich") and not args.sprime_file:
+        raise SystemExit(f"--sprime-file is required for --schema-mode {args.schema_mode}")
     if args.schema_mode == "gold_tables" and args.split != "cal_a300":
         raise SystemExit("--schema-mode gold_tables is an oracle: it is allowed on --split cal_a300 only")
 
@@ -225,7 +229,7 @@ def run_eval_generator_only(
     if Path(args.db_dir).resolve() == Path(LOCAL_DB_DIR).resolve():  # rebuild /content/bird_db from BIRD zips on Drive
         ensure_databases(str(Path(args.data_dir).resolve().parent))
 
-    sprime_entries = load_sprime_entries(args.sprime_file) if args.schema_mode == "sprime" else None
+    sprime_entries = load_sprime_entries(args.sprime_file) if args.schema_mode in ("sprime", "sprime_rich") else None
     sprime_tables = (
         {qid: entry["tables"] for qid, entry in sprime_entries.items()}
         if sprime_entries is not None else None
@@ -272,6 +276,16 @@ def run_eval_generator_only(
     if args.schema_mode == "sprime":
         assert sprime_tables is not None
         schema_fn = make_sprime_schema_fn(sprime_tables, args.db_dir)
+    elif args.schema_mode == "sprime_rich":
+        assert sprime_tables is not None
+
+        def count_tokens(question: str, schema: str, evidence: str) -> int:  # `tokenizer` is loaded with the model below.
+            prompt = build_prompt(question, schema, evidence, prompt_format=args.prompt_format)
+            return len(tokenizer.encode(prompt, add_special_tokens=True))
+        schema_fn = make_rich_schema_fn(
+            sprime_tables, args.db_dir, args.bird_root,
+            {f"{data_path.stem}:{i}": {k: row.get(k) for k in ("db_id", "question", "evidence")}
+             for i, row in zip(eval_indices, eval_rows)}, count_tokens, args.max_prompt_length)
     elif args.schema_mode == "gold_tables":  # The only place where gold reaches the prompt; cal-A 300 only.
         schema_fn = make_sprime_schema_fn(
             {f"{data_path.stem}:{i}": gold_tables(row.get("SQL") or row["sql"], resolve_db(args.db_dir, row["db_id"]))
@@ -318,9 +332,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="Evaluation split (default: cal_a300; bird_dev requires NB05 S5.4)")
     parser.add_argument("--checkpoint", default=None,
                         help="base model id or adapter folder (required for b2-b5; defaults to base generator for b0-b1)")
-    parser.add_argument("--schema-mode", required=True, choices=["full", "sprime", "gold_tables"],
+    parser.add_argument("--schema-mode", required=True, choices=["full", "sprime", "sprime_rich", "gold_tables"],
                         help="gold_tables: ORACLE diagnostic, cal_a300 only")
-    parser.add_argument("--sprime-file", help="s_prime_<split>.jsonl from S1 (required for sprime)")
+    parser.add_argument("--sprime-file", help="s_prime_<split>.jsonl from S1 (required for sprime and sprime_rich)")
+    parser.add_argument("--bird-root", default=LOCAL_BIRD_ROOT, help="unpacked BIRD zips (column descriptions, sprime_rich)")
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--db-dir", default=LOCAL_DB_DIR)
     parser.add_argument("--train-data", nargs="+", default=None,

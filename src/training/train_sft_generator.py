@@ -634,6 +634,7 @@ def run_sft_training(
                         scheduler.step()  # Only after a real update: the scaler skips some.
                 logger.log(step=step, epoch=epoch, loss=float(loss.detach()),
                            peak_vram_bytes=torch.cuda.max_memory_allocated(device) if str(device).startswith("cuda") else None,
+                           peak_reserved_bytes=torch.cuda.max_memory_reserved(device) if str(device).startswith("cuda") else None,
                            optimizer_updated=updated, **metrics)
                 if updated and step % save_steps == 0:
                     checkpoint = save_checkpoint(output_dir, model, optimizer, step, scaler=scaler, scheduler=scheduler,

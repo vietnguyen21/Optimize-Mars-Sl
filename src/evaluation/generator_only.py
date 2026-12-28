@@ -140,6 +140,42 @@ def make_sprime_schema_fn(sprime_tables: Dict[str, List[str]], db_dir: str) -> C
     return schema_fn
 
 
+def make_rich_schema_fn(sprime_tables: Dict[str, List[str]], db_dir: str, bird_root: str, rows: Dict[str, Dict[str, Any]],
+                        count_tokens: Callable[[str, str, str], int], limit: int) -> Callable[[Dict[str, Any], str], str]:
+    """schema_fn(row, row_id) with the text of the `schema` screen (src.training.rich_schema) for the tables of S'.
+
+    rows = {row id: row}; only db_id, question and evidence are read. count_tokens(question, schema, evidence) measures the
+    whole prompt; a prompt over `limit` loses its values, then its descriptions, else the run stops."""
+    from src.training import rich_schema
+    from src.training.runtime import resolve_db
+    by_db: Dict[str, List[str]] = {}
+    for row_id, row in rows.items():
+        by_db.setdefault(row["db_id"], []).append(row_id)
+    folders = {db_id: rich_schema.description_folder(bird_root, db_id) for db_id in by_db}  # All, before any work.
+    parts, matched = {}, {}
+    for db_id, ids in by_db.items():
+        connection = rich_schema.connect(resolve_db(db_dir, db_id))
+        try:
+            names = {name for name, in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for row_id in ids:
+                missing = set(sprime_tables[row_id]) - names
+                if missing:
+                    raise ValueError(f"S' lists tables absent from {db_id}: {sorted(missing)}")
+            schema = rich_schema.read_schema(connection)
+            parts[db_id] = rich_schema.build_parts(connection, schema, folders[db_id])
+            matched.update(zip(ids, rich_schema.match_values(
+                connection, schema, [(rows[i]["question"], rows[i].get("evidence")) for i in ids])))
+        finally:
+            connection.close()
+
+    def schema_fn(row: Dict[str, Any], row_id: str) -> str:
+        return rich_schema.fitted_text(
+            parts[row["db_id"]], matched[row_id], sprime_tables[row_id],
+            lambda text: count_tokens(row["question"], text, row.get("evidence", "") or ""), limit)[0]
+
+    return schema_fn
+
+
 def gold_tables(sql: str, db_path: str) -> List[str]:
     """ORACLE: the database tables named in a gold query, for the gold_tables diagnostic only."""
     import sqlglot

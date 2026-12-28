@@ -7,11 +7,13 @@ renamed to .damaged-<name>-<UTC time>, never deleted.
 Outputs: <drive-root>/runs/m3-m32-<screen>-seed42/ (training) and runs/m5-eval-m32-<screen>-seed42/ (evaluation).
 owner.json in both folders keeps a second machine out while this one is alive (src/training/run_owner.py).
 
-Three more names are not screens:
+Four more names are not screens:
   check20      training only: 20 steps of the control recipe, killed after step 12, resumed from the save at step 10 in
                a new process; the losses of steps 11 and 12 must repeat
   fp16         evaluation only: the finished control on cal-A 300 with 16-bit base weights
   gold_tables  evaluation only: the finished control on cal-A 300 with the gold tables as schema (ORACLE, no result)
+  mem3072      memory check for the two 3,072-token screens on a T4: 3 steps of the control recipe on the 24 longest rows
+               that fit, then one answer to the longest prompt that fits; no score
 
 Example:
   python scripts/colab/run_screen.py --screen check20
@@ -54,15 +56,15 @@ CONTROL = dict(
     sprime_sha256="3a42211bf614eb1f4b99a3c64c165fb76ad2c33307a34e69cab167dce42eaa65",
     torch="2.11.0+cu128",  # Colab runtime 2026.07
 )
-# None in sft_data or max_new_tokens: not fixed yet (T98 phase B), the screen cannot run.
+# None in sft_data or max_new_tokens: not fixed yet (T98 phase B2), the screen cannot run.
 FACTORS = {
     "control": {},
     "cosine": dict(lr_schedule="cosine", warmup_steps=42),
     "epoch2": dict(start_from="control", max_steps=1676),
     "rank64": dict(lora_rank=64),
-    "schema": dict(sft_data=None, sft_sha256=None, max_length=3072, max_prompt_length=3072),
+    "schema": dict(sft_data=None, sft_sha256=None, max_length=3072, max_prompt_length=3072, schema_mode="sprime_rich"),
     "trace": dict(sft_data=None, sft_sha256=None, max_new_tokens=None),
-    "len3072": dict(max_length=3072, max_steps="epoch", expected_rows=None),  # epoch: ceil(kept rows / accumulation)
+    "len3072": dict(max_length=3072, max_steps=897, expected_rows=7176),  # ceil(7,176 / 8) steps: one pass, as the control
     "chat": dict(prompt_format="v2chat"),
     "longcot": dict(sft_data=None, sft_sha256=None, max_new_tokens=None),
 }
@@ -73,7 +75,9 @@ DIAGNOSTICS = {
 }
 CHECK20 = dict(max_steps=20, save_steps=10, dropped_rows=942)  # One save before the end, so a resume starts there.
 CHECK20_TOLERANCE = 0.001  # Largest absolute loss difference of a repeated step; fixed before the first run.
-RUNS = {**FACTORS, **DIAGNOSTICS, "check20": CHECK20}
+# Three steps: the last one follows a save, so it holds all a long run holds. Rows: 3 steps x 8.
+MEM3072 = dict(max_length=3072, max_prompt_length=3072, max_steps=3, save_steps=2, expected_rows=24, fitting_rows=7176)
+RUNS = {**FACTORS, **DIAGNOSTICS, "check20": CHECK20, "mem3072": MEM3072}
 
 
 def screen_config(name: str) -> Dict[str, object]:
@@ -107,7 +111,7 @@ def training_env(config: Dict[str, object], root: Path) -> Dict[str, str]:
 
 
 def evaluation_args(name: str, config: Dict[str, object], root: Path, checkpoint: Path) -> List[str]:
-    sprime = ["--sprime-file", str(root / str(config["sprime_file"]))] if config["schema_mode"] == "sprime" else []
+    sprime = ["--sprime-file", str(root / str(config["sprime_file"]))] if config["schema_mode"] != "gold_tables" else []
     return ["--run-dir", str(evaluation_dir(root, name)), "--baseline", "b4",
             "--split", str(config["split"]), "--checkpoint", str(checkpoint),
             "--schema-mode", str(config["schema_mode"]), *sprime,
@@ -198,13 +202,8 @@ def read_metrics(out: Path) -> List[Dict[str, object]]:
 
 
 def finished_checkpoint(out: Path, max_steps: object) -> Optional[Path]:
-    """Final checkpoint of a completed training, else None, also when that checkpoint is damaged.
-
-    "epoch" takes the step count the trainer recorded."""
-    rows = read_metrics(out)
-    if max_steps == "epoch":
-        max_steps = next((r["config"]["max_steps"] for r in reversed(rows) if r.get("event") == "config"), None)
-    if not any(r.get("event") == "finished" and r["optimizer_steps"] == max_steps for r in rows):
+    """Final checkpoint of a completed training, else None, also when that checkpoint is damaged."""
+    if not any(r.get("event") == "finished" and r["optimizer_steps"] == max_steps for r in read_metrics(out)):
         return None
     checkpoint = out / f"checkpoint-{max_steps}"
     return checkpoint if valid_checkpoint(checkpoint) else None
@@ -432,6 +431,132 @@ def run_and_kill(command: List[str], ready: Callable[[], bool]) -> None:
     print("Training killed on purpose after the save.", flush=True)
 
 
+class GpuOutOfMemory(Exception):
+    """The GPU ran out of memory in a child process."""
+
+
+def run_for_memory(command: List[str], **options) -> None:
+    """subprocess.run(check=True) that shows the output and tells an out-of-memory error from any other failure."""
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                               errors="replace", **options)
+    line_of_error = None
+    with process.stdout:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            if re.search(r"CUDA (error: )?out of memory", line, re.I):
+                line_of_error = line_of_error or re.sub(r"\x1b\[[\d;]*m", "", line).strip()
+    code = process.wait()
+    if code and line_of_error:
+        raise GpuOutOfMemory(line_of_error)
+    if code:
+        raise SystemExit(f"The command ended with exit code {code}, not for lack of GPU memory. This says nothing about "
+                         "the 3,072-token screens; read the output above, then run the same command again.")
+
+
+def longest_rows(rows: List[Dict[str, object]], tokenizer, count: int, limit: int) -> Dict[str, object]:
+    """Lines (from 0) and token counts of the `count` longest training examples and of the longest prompt that fit."""
+    from src.training.train_sft_generator import CompletionOnlyDataCollator
+    collator = CompletionOnlyDataCollator(tokenizer, max_length=10**9)
+    items = [collator.encode_example(row) for row in rows]
+    examples = sorted(((len(item["input_ids"]), -i) for i, item in enumerate(items) if len(item["input_ids"]) <= limit), reverse=True)
+    prompts = [(item["pred_position"] + 1, -i) for i, item in enumerate(items) if item["pred_position"] < limit]
+    return dict(fitting_rows=len(examples), lines=[-i for _, i in examples[:count]], row_tokens=[n for n, _ in examples[:count]],
+                prompt_line=-max(prompts)[1], prompt_tokens=max(prompts)[0])
+
+
+def pick_mem3072_rows(root: str, tokenizer=None) -> None:
+    """Writes longest_rows.jsonl (training input) and longest_rows.json (lengths) into the run folder."""
+    root, config = Path(root), screen_config("mem3072")
+    if tokenizer is None:
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(config["generator"], revision=config["model_revision"])
+    source = [line for line in (root / str(config["sft_data"])).read_bytes().split(b"\n") if line]
+    picked = longest_rows([json.loads(line) for line in source], tokenizer, config["expected_rows"], config["max_length"])
+    if picked["fitting_rows"] != config["fitting_rows"]:
+        raise SystemExit(f"{picked['fitting_rows']} rows fit {config['max_length']} tokens, expected "
+                         f"{config['fitting_rows']}; stop and report")
+    run_dir = root / "runs" / train_run_id("mem3072")
+    check_owner()
+    (run_dir / "longest_rows.jsonl").write_bytes(b"".join(source[i] + b"\n" for i in picked["lines"]))
+    (run_dir / "longest_rows.json").write_text(json.dumps(picked), encoding="utf-8")
+
+
+def answer_longest_prompt(root: str, checkpoint: str) -> None:
+    """One answer with the trained weights, loaded as in the evaluation; writes generation.json into the run folder."""
+    import types
+    try:
+        import resource  # noqa: F401
+    except ImportError:  # Windows: see cpu_check.
+        sys.modules["resource"] = types.ModuleType("resource")
+    import torch
+    from src.evaluation.generator_only import make_hf_generate_fn
+    from src.training.runtime import load_causal_model
+    config, run_dir = screen_config("mem3072"), Path(root) / "runs" / train_run_id("mem3072")
+    line = json.loads((run_dir / "longest_rows.json").read_text(encoding="utf-8"))["prompt_line"]
+    source = [text for text in (Path(root) / str(config["sft_data"])).read_bytes().split(b"\n") if text]
+    row = json.loads(source[line])
+    model, tokenizer = load_causal_model(checkpoint, training=False, device="cuda:0", base_weights=str(config["base_weights"]))
+    generate = make_hf_generate_fn(model, tokenizer, str(config["prompt_format"]), config["max_prompt_length"], config["max_new_tokens"])
+    started = time.perf_counter()
+    result = generate(row["question"], row["schema"], row.get("evidence") or "")
+    if result["overlength"]:
+        raise SystemExit("The prompt was not generated from: it is over the limit.")
+    check_owner()
+    (run_dir / "generation.json").write_text(json.dumps(dict(
+        prompt_tokens=result["tokens_in"], output_tokens=result["tokens_out"], seconds=time.perf_counter() - started,
+        gpu=torch.cuda.get_device_name(0), peak_allocated_bytes=torch.cuda.max_memory_allocated(0),
+        peak_reserved_bytes=torch.cuda.max_memory_reserved(0))), encoding="utf-8")
+
+
+def training_memory(out: Path) -> Dict[str, object]:
+    """Peaks and seconds per step of the last training launch in the log."""
+    rows = read_metrics(out)
+    first = max((i for i, row in enumerate(rows) if row.get("event") == "config"), default=len(rows))
+    steps = [row for row in rows[first:] if "step" in row]
+    times = [row["time_unix"] for row in [*rows[first:first + 1], *steps]]
+    return dict(steps=[row["step"] for row in steps], seconds_per_step=[round(b - a, 1) for a, b in zip(times, times[1:])],
+                **{key: max((row.get(name) or 0 for row in steps), default=0) for key, name in (
+                    ("peak_allocated_bytes", "peak_vram_bytes"), ("peak_reserved_bytes", "peak_reserved_bytes"))})
+
+
+def run_mem3072(config: Dict[str, object], root: Path, provenance: Dict[str, object], train: Callable[..., None],
+                call: Callable[..., None]) -> None:
+    """Trains on the longest rows, then answers the longest prompt. Only a GPU out-of-memory error means FAILED."""
+    run_dir, out = root / "runs" / train_run_id("mem3072"), training_dir(root, "mem3072")
+    saved = run_dir / "memory.json"
+    with claim_run(run_dir, launch_record("mem3072", config, provenance)):
+        report = readable_json(saved)
+        if report is None:
+            if not all((run_dir / name).exists() for name in ("longest_rows.jsonl", "longest_rows.json")):
+                call("pick_mem3072_rows", str(root))
+            report = dict(result="MEM3072_OK", error=None)
+            try:
+                checkpoint = finished_checkpoint(out, config["max_steps"])
+                if checkpoint is None:
+                    for path in sorted(out.glob("checkpoint-*")):  # A resumed launch would not show its first steps.
+                        set_aside(path, "replaced")
+                    check_owner()
+                    train(train_run_id("mem3072"),
+                          dict(training_env(config, root), SFT_DATA=(run_dir / "longest_rows.jsonl").as_posix()))
+                    checkpoint = finished_checkpoint(out, config["max_steps"])
+                    if checkpoint is None:
+                        raise SystemExit(f"Training of mem3072 ended before step {config['max_steps']}; read the executed notebook.")
+                call("answer_longest_prompt", str(root), str(checkpoint))
+            except GpuOutOfMemory as exc:
+                report.update(result="MEM3072_FAILED", error=str(exc))
+            generation = readable_json(run_dir / "generation.json") if report["error"] is None else None
+            picked = readable_json(run_dir / "longest_rows.json")
+            report.update(row_tokens=picked["row_tokens"], prompt_tokens=picked["prompt_tokens"],
+                          training=training_memory(out), generation=generation)
+            check_owner()
+            saved.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report, indent=2), flush=True)
+    line = f"{report['result']} {train_run_id('mem3072')} {saved}"
+    if report["result"] != "MEM3072_OK":
+        raise SystemExit(f"{line}: {report['error']}")
+    print(line, flush=True)
+
+
 def check_inputs(config: Dict[str, object], root: Path) -> None:
     import torch
     from src.training.checkpoint_sync import digest
@@ -444,7 +569,11 @@ def check_inputs(config: Dict[str, object], root: Path) -> None:
             raise SystemExit(f"{path} differs from the frozen sha256; stop and report.")
 
 
-def colab_train(root: Path) -> Callable[..., None]:
+def checked_run(command: List[str], **options) -> None:
+    subprocess.run(command, check=True, **options)
+
+
+def colab_train(root: Path, run: Callable[..., None] = checked_run) -> Callable[..., None]:
     def train(run_id: str, env: Dict[str, str], stop: Optional[Callable[[], bool]] = None) -> None:
         pairs = [arg for key, value in env.items() for arg in ("--set", f"{key}={value}")]
         command = [sys.executable, str(REPO / "scripts" / "colab" / "run_stage.py"), "--stage", "sft",
@@ -452,17 +581,29 @@ def colab_train(root: Path) -> Callable[..., None]:
         if stop:
             run_and_kill(command, stop)
         else:
-            subprocess.run(command, check=True, cwd=str(REPO))
+            run(command, cwd=str(REPO))
     return train
 
 
-def colab_evaluate(args: List[str]) -> None:
+def installed_env(run_dir: str) -> Dict[str, str]:
     # A new session that only evaluates has not run Notebook 02, which installs the pinned packages.
-    env = dict(os.environ, PIPELINE_MODE="train", INSTALL_DEPS="1", KAGGLE_OUTPUT_DIR=args[1], HF_HOME="/content/hf-cache")
+    env = dict(os.environ, PIPELINE_MODE="train", INSTALL_DEPS="1", KAGGLE_OUTPUT_DIR=run_dir, HF_HOME="/content/hf-cache")
     install = "from src.training.kaggle import install_dependencies; install_dependencies('.', 'sft_jepa_3b')"
     subprocess.run([sys.executable, "-c", install], check=True, cwd=str(REPO), env=env)
+    return env
+
+
+def colab_evaluate(args: List[str]) -> None:
+    env = installed_env(args[1])
     subprocess.run([sys.executable, str(REPO / "scripts" / "eval_generator_only.py"), *args, "--db-dir", LOCAL_DB_DIR],
                    check=True, cwd=str(REPO), env=env)
+
+
+def colab_call(function: str, root: str, *args: str) -> None:
+    """One function of this module in its own process, which frees the GPU at its end."""
+    code = f"import sys; from scripts.colab.run_screen import {function}; {function}(*sys.argv[1:])"
+    run_for_memory([sys.executable, "-c", code, root, *args], cwd=str(REPO),
+                   env=installed_env(str(Path(root) / "runs" / train_run_id("mem3072"))))
 
 
 # --------------------------------------------------------------------------- CPU check
@@ -472,11 +613,12 @@ class SimulatedCut(Exception):
 
 
 def tiny_config(config: Dict[str, object]) -> Dict[str, object]:
-    """Same factors, a few steps: 838 becomes 4, 1,676 becomes 8, warm-up 42 becomes 1."""
-    steps = config["max_steps"]
+    """Same factors, a few steps: 838 and 897 become 4, 1,676 becomes 8, warm-up 42 becomes 1."""
     tiny = dict(config, sft_data="sft.jsonl", sprime_file="s_prime.jsonl", expected_rows=8, accumulation=2, save_steps=2,
-                max_steps=steps if steps == "epoch" else int(steps) * 4 // 838, warmup_steps=min(1, config["warmup_steps"]),
+                max_steps=int(config["max_steps"]) * 4 // 838, warmup_steps=min(1, config["warmup_steps"]),
                 max_new_tokens=8)
+    if "fitting_rows" in config:  # mem3072 keeps its steps.
+        return dict(tiny, max_steps=3, expected_rows=6, fitting_rows=8)
     # check20 keeps its shape: one save, halfway.
     return dict(tiny, max_steps=6, save_steps=3, dropped_rows=0) if "dropped_rows" in config else tiny
 
@@ -558,13 +700,13 @@ def cpu_check(name: str) -> None:
             tiny_train(root, run_id, env, lambda forward: cut_once("train", forward, 6))
 
     def evaluate(argv: List[str]) -> None:
-        args = parse_args([*argv, "--db-dir", str(root)])
+        args = parse_args([*argv, "--db-dir", str(root), "--bird-root", str(root)])
         model, tokenizer = tiny_model()
         generate = generator_only.make_hf_generate_fn(type(model).from_pretrained(args.checkpoint), tokenizer,
                                                       args.prompt_format, args.max_prompt_length, args.max_new_tokens)
         data = root / "data" / "retrieval_dev.jsonl"
         with patch.multiple(generator_only, CAL_A_SIZE=size, CAL_A_SHA256=generator_only.sha256_file(data)):
-            run_eval_generator_only(args, generate_fn=cut_once("evaluate", generate, 3))
+            run_eval_generator_only(args, generate_fn=cut_once("evaluate", generate, 3), tokenizer=tokenizer)
 
     config = tiny_config(screen_config(name))
     size = 662 if name in DIAGNOSTICS else 4  # The cal-A 300 sample is defined on the full file only.
@@ -574,6 +716,7 @@ def cpu_check(name: str) -> None:
         connection = sqlite3.connect(root / "tiny.sqlite")
         connection.execute("CREATE TABLE t(x)")
         connection.close()
+        (root / "train" / "train_databases" / "tiny" / "database_description").mkdir(parents=True)
         row = dict(db_id="tiny", evidence="", schema="CREATE TABLE t(x);", SQL="SELECT COUNT(*) FROM t")
         for path, rows in {
             root / "sft.jsonl": [dict(row, question=f"Train {i}?") for i in range(8)],
@@ -586,6 +729,17 @@ def cpu_check(name: str) -> None:
                 for _ in range(2):  # The second time it only reads the log again.
                     run_check20(config, root, code_provenance(), train)
                 print("CPU_CHECK_OK check20 (tiny random model: not a result)", flush=True)
+                return
+            if name == "mem3072":
+                def call(function: str, *args: str) -> None:  # The trained model has no LoRA adapter to load here.
+                    with patch.dict(MEM3072, sft_data="sft.jsonl", expected_rows=6, fitting_rows=8):
+                        if function == "pick_mem3072_rows":
+                            pick_mem3072_rows(*args, tokenizer=tiny_model()[1])
+                        else:
+                            (root / "runs" / train_run_id(name) / "generation.json").write_text('{"gpu": null}')
+                for _ in range(2):  # The second time it only prints the saved report.
+                    run_mem3072(config, root, code_provenance(), train, call)
+                print("CPU_CHECK_OK mem3072 (tiny random model: no memory measured, no answer generated)", flush=True)
                 return
             if config["start_from"] or name in DIAGNOSTICS:
                 kept, cuts = cuts, set()
@@ -606,7 +760,7 @@ def cpu_check(name: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--screen", required=True, choices=list(RUNS), help="a screen, or one of the three names above")
+    parser.add_argument("--screen", required=True, choices=list(RUNS), help="a screen, or one of the four names above")
     parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
     parser.add_argument("--cpu-check", action="store_true", help="tiny model in a temporary folder; writes nothing to Drive")
     args = parser.parse_args()
@@ -621,6 +775,11 @@ def main() -> None:
     check_inputs(config, root)
     if args.screen == "check20":
         run_check20(config, root, provenance, colab_train(root))
+    elif args.screen == "mem3072":
+        import torch
+        if torch.cuda.get_device_name(0) != "Tesla T4":
+            raise SystemExit(f"The memory check is for a Tesla T4, not {torch.cuda.get_device_name(0)}.")
+        run_mem3072(config, root, provenance, colab_train(root, run_for_memory), colab_call)
     elif args.screen in DIAGNOSTICS:
         run_diagnostic(args.screen, config, root, provenance, colab_evaluate)
     else:

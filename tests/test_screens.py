@@ -2,10 +2,11 @@
 import contextlib
 import copy
 import hashlib
+import inspect
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import random
 import shutil
 import sqlite3
@@ -178,7 +179,7 @@ class TestFrozenTable(unittest.TestCase):
         "control": set(), "cosine": {"lr_schedule", "warmup_steps"}, "epoch2": {"start_from", "max_steps"},
         "rank64": {"lora_rank"}, "chat": {"prompt_format"},
         "len3072": {"max_length", "max_steps", "expected_rows"},
-        "schema": {"sft_data", "sft_sha256", "max_length", "max_prompt_length"},
+        "schema": {"sft_data", "sft_sha256", "max_length", "max_prompt_length", "schema_mode"},
         "trace": {"sft_data", "sft_sha256", "max_new_tokens"}, "longcot": {"sft_data", "sft_sha256", "max_new_tokens"},
     }
 
@@ -196,6 +197,30 @@ class TestFrozenTable(unittest.TestCase):
         self.assertEqual(steps_per_epoch(control["expected_rows"], 1, control["accumulation"]), control["max_steps"])
         self.assertEqual(rs.screen_config("cosine")["warmup_steps"], 42)
         self.assertEqual(rs.screen_config("epoch2")["max_steps"], 1676)
+        longer = rs.screen_config("len3072")
+        self.assertEqual([longer[k] for k in ("max_length", "expected_rows", "max_steps", "sft_sha256")],
+                         [3072, 7176, 897, control["sft_sha256"]])
+        self.assertEqual(steps_per_epoch(longer["expected_rows"], 1, longer["accumulation"]), longer["max_steps"])
+
+    def test_the_other_names_equal_those_of_the_commit_before_phase_b(self):
+        # Configuration, Notebook 02 variables and evaluation arguments, recorded by running this code on 6d209c7.
+        recorded = dict(control="e6c88d94a0ca7e2b", cosine="ef25b946162e6d58", epoch2="e6f68307c44a45be",
+                        rank64="c72ea74b9b0efc0e", chat="12458a06c64fad9d", fp16="071b2f74397ba3cc",
+                        gold_tables="c9c233571039c16c", check20="6084890cffceb4c0")
+        root, found = PurePosixPath("/d"), {}
+        for name in recorded:
+            config = rs.screen_config(name)
+            record = [config, rs.training_env(config, root),
+                      [arg.replace("\\", "/") for arg in rs.evaluation_args(name, config, root, root / "c")]]
+            found[name] = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()[:16]
+        self.assertEqual(found, recorded)
+
+    def test_schema_screen_evaluates_with_the_richer_text(self):
+        args = rs.evaluation_args("schema", {**rs.CONTROL, **rs.FACTORS["schema"]}, Path("/d"), Path("/d/c"))
+        options = dict(zip(args[::2], args[1::2]))
+        self.assertEqual([options[k] for k in ("--schema-mode", "--max-prompt-length", "--max-new-tokens")],
+                         ["sprime_rich", "3072", "256"])
+        self.assertTrue(options["--sprime-file"].endswith("s_prime_cal_a.jsonl"))
 
     def test_unfinished_screens_stop(self):
         for name in ("schema", "trace", "longcot"):
@@ -210,7 +235,7 @@ class TestFrozenTable(unittest.TestCase):
         self.assertEqual(kwargs("cosine"), dict(B4_KWARGS, lr_schedule="cosine", warmup_steps=42))
         self.assertEqual(kwargs("rank64"), dict(B4_KWARGS, lora_rank=64))
         self.assertEqual(kwargs("epoch2"), dict(B4_KWARGS, max_steps=1676))
-        self.assertEqual(kwargs("len3072"), dict(B4_KWARGS, max_length=3072, max_steps="epoch"))
+        self.assertEqual(kwargs("len3072"), dict(B4_KWARGS, max_length=3072, max_steps=897))
         self.assertEqual(kwargs("chat"), B4_KWARGS)
         self.assertEqual(rs.training_env(rs.screen_config("chat"), Path("/d"))["PROMPT_FORMAT"], "v2chat")
 
@@ -614,9 +639,121 @@ class TestRunScreen(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "ended before"):
             self.run_screen(train=lambda *a: self.finish("control", 20))
 
-    def test_epoch_length_is_read_from_the_training_log(self):
-        self.finish("len3072", 901)
-        self.assertEqual(rs.finished_checkpoint(rs.training_dir(self.root, "len3072"), "epoch").name, "checkpoint-901")
+    def mem3072(self, train=None, call=None):
+        config = rs.screen_config("mem3072")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            rs.run_mem3072(config, self.root, self.PROVENANCE, train, call)
+        return output.getvalue()
+
+    def mem3072_parts(self, train_error=None, answer_error=None):
+        """A training and the two helper processes that write what the real ones write."""
+        run_dir, out, calls = self.root / "runs" / "m3-m32-mem3072-seed42", rs.training_dir(self.root, "mem3072"), []
+
+        def train(run_id, env):
+            calls.append((run_id, env["SFT_DATA"], env["MAX_LENGTH"], env["MAX_STEPS"], env["SAVE_STEPS"], env["SFT_EXPECTED_ROWS"]))
+            self.assertFalse(list(out.glob("checkpoint-*")))
+            out.mkdir(parents=True, exist_ok=True)
+            with (out / "metrics.jsonl").open("a") as f:
+                f.write(json.dumps(dict(event="config", time_unix=100.0)) + "\n")
+                for step, gib in ((1, 9), (2, 11), (3, 10)):
+                    if step == 3 and train_error:
+                        save_valid_checkpoint(out, 2)
+                        raise train_error
+                    f.write(json.dumps(dict(step=step, optimizer_updated=True, time_unix=100.0 + 30 * step,
+                                            peak_vram_bytes=gib * 2**30, peak_reserved_bytes=(gib + 1) * 2**30)) + "\n")
+                f.write(json.dumps(dict(event="finished", optimizer_steps=3)) + "\n")
+            save_valid_checkpoint(out, 3)
+
+        def call(function, root, *args):
+            calls.append(function)
+            if function == "pick_mem3072_rows":
+                (run_dir / "longest_rows.jsonl").write_text("{}\n")
+                (run_dir / "longest_rows.json").write_text(json.dumps(dict(row_tokens=[3072, 3051], prompt_tokens=3040)))
+            elif answer_error:
+                raise answer_error
+            else:
+                self.assertTrue(args[0].endswith("checkpoint-3"))
+                (run_dir / "generation.json").write_text(json.dumps(dict(gpu="Tesla T4", prompt_tokens=3040)))
+        return dict(train=train, call=call), calls, run_dir / "memory.json"
+
+    def test_mem3072_measures_once(self):
+        parts, calls, saved = self.mem3072_parts()
+        output = self.mem3072(**parts)
+        self.assertIn("\nMEM3072_OK m3-m32-mem3072-seed42 ", output)
+        report = json.loads(saved.read_text())
+        self.assertEqual(report["training"], dict(steps=[1, 2, 3], seconds_per_step=[30.0, 30.0, 30.0],
+                                                  peak_allocated_bytes=11 * 2**30, peak_reserved_bytes=12 * 2**30))
+        self.assertEqual((report["row_tokens"], report["prompt_tokens"], report["generation"]["gpu"]), ([3072, 3051], 3040, "Tesla T4"))
+        self.assertEqual(calls, ["pick_mem3072_rows", ("m3-m32-mem3072-seed42", (saved.parent / "longest_rows.jsonl").as_posix(),
+                                                       "3072", "3", "2", "24"), "answer_longest_prompt"])
+        self.assertEqual(self.mem3072(), output)  # Finished: only the saved report is printed.
+
+    def test_mem3072_fails_only_for_lack_of_memory(self):
+        for where in ("train_error", "answer_error"):
+            parts, _, saved = self.mem3072_parts(**{where: rs.GpuOutOfMemory("CUDA out of memory. Tried x")})
+            for _ in range(2):  # The second time without a new try.
+                with self.assertRaisesRegex(SystemExit, "^MEM3072_FAILED .*Tried x"):
+                    self.mem3072(**parts)
+                parts = {}
+            self.assertEqual(json.loads(saved.read_text())["result"], "MEM3072_FAILED")
+            shutil.rmtree(self.root / "runs")
+
+    def test_mem3072_starts_again_after_any_other_error(self):
+        for where in ("train_error", "answer_error"):
+            parts, _, saved = self.mem3072_parts(**{where: SystemExit("exit code 1")})
+            with self.assertRaisesRegex(SystemExit, "exit code 1"):
+                self.mem3072(**parts)
+            self.assertFalse(saved.exists())
+            parts, calls, _ = self.mem3072_parts()
+            self.assertIn("MEM3072_OK", self.mem3072(**parts))
+            self.assertEqual(len(calls), 2 if where == "train_error" else 1)  # Without the parts that are done.
+            self.assertEqual(json.loads(saved.read_text())["training"]["steps"], [1, 2, 3])
+            shutil.rmtree(self.root / "runs")
+
+    def test_mem3072_differs_from_the_control_only_in_length(self):
+        control, check = rs.screen_config("control"), rs.screen_config("mem3072")
+        self.assertEqual({k: v for k, v in check.items() if control.get(k) != v},
+                         dict(max_length=3072, max_prompt_length=3072, max_steps=3, save_steps=2, expected_rows=24, fitting_rows=7176))
+        self.assertGreaterEqual(check["expected_rows"], check["max_steps"] * check["accumulation"])
+        self.assertEqual(rs.FACTORS["len3072"]["expected_rows"], check["fitting_rows"])
+
+    def test_out_of_memory_is_told_from_other_errors(self):
+        def run(text, code):
+            command = [sys.executable, "-c", f"import sys; print({text!r}); sys.exit({code})"]
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                try:
+                    rs.run_for_memory(command, cwd=str(REPO))
+                finally:
+                    self.assertIn(text.split(":")[-1], output.getvalue())
+        for text in ("\x1b[1;31mOutOfMemoryError\x1b[0m: CUDA out of memory. Tried to allocate 20.00 MiB.",
+                     "RuntimeError: CUDA error: out of memory"):
+            with self.assertRaisesRegex(rs.GpuOutOfMemory, "^(OutOfMemoryError: CUDA out|RuntimeError)"):
+                run(text, 1)
+            run(text, 0)  # Survived.
+        with self.assertRaisesRegex(SystemExit, "exit code 3, not for lack of GPU memory"):
+            run("Traceback: x", 3)
+
+    def test_longest_rows(self):
+        rows = [dict(question="q" * n, schema="s", answer=a) for n, a in ((5, "a"), (50, "a"), (9, "a" * 30), (9, "a"), (60, "a"))]
+        lengths = [len(CompletionOnlyDataCollator(ByteTokenizer(), max_length=9999).encode_example(row)["input_ids"]) for row in rows]
+        picked = rs.longest_rows(rows, ByteTokenizer(), 3, lengths[1])
+        self.assertEqual((picked["fitting_rows"], picked["lines"], picked["row_tokens"]),
+                         (4, [1, 2, 3], [lengths[1], lengths[2], lengths[3]]))
+        self.assertEqual(picked["prompt_line"], 4)  # Its example is too long, its prompt is not.
+        self.assertLessEqual(picked["prompt_tokens"], lengths[1])
+        self.assertEqual(picked["prompt_tokens"], 1 + len(build_prompt("q" * 60, "s")))
+
+    def test_phase_b_screens_run_once_their_files_are_frozen(self):
+        code = ("import sys; from scripts.colab import run_screen as rs; "
+                "rs.FACTORS[sys.argv[1]].update(sft_data='x', sft_sha256='x', max_new_tokens=512); "
+                "rs.RUNS[sys.argv[1]] = rs.FACTORS[sys.argv[1]]; rs.cpu_check(sys.argv[1])")
+        if torch is None:
+            self.skipTest("PyTorch not installed")
+        for name in ("schema", "trace"):
+            result = subprocess.run([sys.executable, "-c", code, name], capture_output=True, text=True, encoding="utf-8",
+                                    cwd=REPO, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            self.assertIn(f"CPU_CHECK_OK {name} checkpoint-4", result.stdout)
 
     @unittest.skipIf(torch is None, "PyTorch not installed")
     def test_cpu_mode_cuts_and_resumes(self):
@@ -624,7 +761,8 @@ class TestRunScreen(unittest.TestCase):
             import tokenizers, transformers  # noqa: F401,E401
         except ImportError:
             self.skipTest("Transformers required")
-        for name, last, cuts in (("epoch2", 8, 2), ("len3072", 4, 2), ("gold_tables", 4, 1), ("check20", None, 0)):
+        for name, last, cuts in (("epoch2", 8, 2), ("len3072", 4, 2), ("gold_tables", 4, 1), ("check20", None, 0),
+                                 ("mem3072", None, 0)):
             result = subprocess.run([sys.executable, str(REPO / "scripts" / "colab" / "run_screen.py"), "--screen", name,
                                      "--cpu-check"], capture_output=True, text=True, encoding="utf-8", cwd=REPO,
                                     env=dict(os.environ, PYTHONIOENCODING="utf-8"))
@@ -1015,6 +1153,65 @@ class TestEvaluationOptions(unittest.TestCase):
         self.write("SELECT 1 FROM c")
         with patch.object(self.script, "gold_tables", side_effect=AssertionError("gold read")):
             self.assertEqual(seen(), first)
+
+    def describe(self):
+        folder = self.root / "bird" / "train" / "train_databases" / "tiny" / "database_description"
+        folder.mkdir(parents=True)
+        for table in ("Aa", "b", "c"):
+            (folder / f"{table}.csv").write_text("original_column_name,column_description\nz,the last one\n")
+
+    def rich(self, run, *options, **kwargs):
+        return self.evaluate(run, "--bird-root", str(self.root / "bird"), *options, mode="sprime_rich", split="cal_a662",
+                             generate_fn=kwargs.pop("generate_fn", self.keep), tokenizer=ByteTokenizer(), **kwargs)
+
+    def keep(self, question, schema, evidence):
+        self.seen.append(schema)
+        return dict(sql="SELECT 0", tokens_in=1, tokens_out=1, overlength=False)
+
+    def test_rich_schema_of_the_sprime_tables(self):
+        self.seen = []
+        with self.assertRaisesRegex(FileNotFoundError, "database_description is missing"):
+            self.rich("a")
+        self.describe()
+        connection = sqlite3.connect(self.root / "tiny.sqlite")
+        connection.execute("INSERT INTO c VALUES ('q7')")
+        connection.commit()
+        connection.close()
+        _, meta, folder = self.rich("r", "--max-prompt-length", "3072")
+        self.assertEqual((meta["schema_mode"], meta["oracle"], folder), ("sprime_rich", False, "cal_a662/sprime_rich"))
+        plain = "CREATE TABLE `c` (\n    `z` -- the last one, example: ['q7']\n);"
+        self.assertEqual(self.seen[7], plain.replace("['q7']", "['q7'], in question: ['q7']"))
+        self.assertEqual({text for i, text in enumerate(self.seen) if i != 7}, {plain})
+        first, self.seen = self.seen, []
+        self.write("SELECT 'q3' FROM b")  # Another gold: the same prompts.
+        with patch.object(self.script, "gold_tables", side_effect=AssertionError("gold read")):
+            self.rich("other")
+        self.assertEqual(self.seen, first)
+        # Longest prompt with values: question 7. One token less drops its values only.
+        limit = 1 + len(build_prompt("q7", first[7]))
+        self.seen = []
+        self.rich("limit", "--max-prompt-length", str(limit - 1))
+        self.assertEqual([i for i in range(662) if self.seen[i] != first[i]], [7])
+        self.assertEqual(self.seen[7], "CREATE TABLE `c` (\n    `z` -- the last one\n);")
+        with self.assertRaisesRegex(ValueError, "even without values and descriptions"):
+            self.rich("stop", "--max-prompt-length", "20")
+
+    def test_gold_is_no_argument_of_the_rich_schema(self):
+        self.assertEqual(list(inspect.signature(self.go.make_rich_schema_fn).parameters),
+                         ["sprime_tables", "db_dir", "bird_root", "rows", "count_tokens", "limit"])
+        rows, seen = {}, []
+        with patch.object(self.script, "make_rich_schema_fn",
+                          lambda tables, db_dir, bird_root, given, *a: rows.update(given) or (lambda row, row_id: seen.append(row) or "")):
+            self.seen = []
+            self.rich("a")
+        self.assertEqual({key for row in [*rows.values(), *seen] for key in row}, {"db_id", "question", "evidence"})
+
+    def test_rich_schema_refuses_unknown_tables(self):
+        self.seen = []
+        self.describe()
+        (self.root / "s.jsonl").write_text((self.root / "s.jsonl").read_text().replace('["c"]', '["c", "zz"]'))
+        with self.assertRaisesRegex(ValueError, "absent from tiny: .'zz'."):
+            self.rich("a")
 
     def test_gold_tables_parsing(self):
         db = str(self.root / "tiny.sqlite")
