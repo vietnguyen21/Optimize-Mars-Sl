@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.evaluation.metrics import compare_sql_results, execute_query_safely
+from src.training.run_owner import check_owner
 
 TIMEOUT_S = 30.0
 CAL_A_SIZE = 662
@@ -359,6 +360,7 @@ def evaluate_generator_only(data_path, line_indices, db_dir, generate_fn, schema
                    "n_calls": 0 if overlength else 1, "tokens_in": int(result["tokens_in"]),
                    "tokens_out": int(result["tokens_out"]), "latency_s": latency,
                    "peak_vram_bytes": peak, "overlength": overlength}
+            check_owner()
             sink.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
             sink.flush()
             os.fsync(sink.fileno())
@@ -383,6 +385,7 @@ def evaluate_generator_only(data_path, line_indices, db_dir, generate_fn, schema
                "timeout_s": TIMEOUT_S, "checkpoint": meta["checkpoint"], "commit": meta["commit"],
                "seed": meta["seed"], "n_overlength": sum(r["overlength"] for r in final)}
     cost = build_cost(final, ex)
+    check_owner()
     # Exclusive creation prevents overwriting an earlier experiment.
     with open(out / "predictions.jsonl", "x", encoding="utf-8") as f:
         for r in final:

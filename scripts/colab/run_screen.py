@@ -4,20 +4,29 @@ Runs one frozen M32 configuration on Google Colab: training (Notebook 02), then 
 Each screen changes one factor of the control. Rerunning the same command after a cut session resumes the
 training and the evaluation; another commit or configuration under the same run id is refused.
 Outputs: <drive-root>/runs/m3-m32-<screen>-seed42/ (training) and runs/m5-eval-m32-<screen>-seed42/ (evaluation).
+owner.json in both folders keeps a second machine out while this one is alive (src/training/run_owner.py).
+
+Three more names are not screens:
+  check20      training only: 20 steps of the control recipe, killed after the save at step 10, resumed in a new process
+  fp16         evaluation only: the finished control on cal-A 300 with 16-bit base weights
+  gold_tables  evaluation only: the finished control on cal-A 300 with the gold tables as schema (ORACLE, no result)
 
 Example:
+  python scripts/colab/run_screen.py --screen check20
   python scripts/colab/run_screen.py --screen control
   python scripts/colab/run_screen.py --screen cosine --cpu-check   # same flow, tiny random model, no Drive or GPU
 """
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Iterator, List, Optional
 
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
@@ -25,6 +34,7 @@ if str(REPO) not in sys.path:
 
 from scripts.colab.run_stage import (DEFAULT_DRIVE_ROOT, DEFAULT_GENERATOR, LOCAL_DB_DIR,  # noqa: E402
                                      code_provenance, ensure_drive, has_checkpoint)
+from src.training.run_owner import check_owner, owned  # noqa: E402
 
 # The B4 recipe. The peak learning rate (2e-4), batch size 1 and LoRA alpha (2 x rank) are trainer defaults.
 CONTROL = dict(
@@ -52,10 +62,17 @@ FACTORS = {
     "chat": dict(prompt_format="v2chat"),
     "longcot": dict(sft_data=None, sft_sha256=None, max_new_tokens=None),
 }
+# Evaluations of the finished control; they choose no factor.
+DIAGNOSTICS = {
+    "fp16": dict(split="cal_a300", base_weights="fp16"),
+    "gold_tables": dict(split="cal_a300", schema_mode="gold_tables"),
+}
+CHECK20 = dict(max_steps=20, save_steps=10, dropped_rows=942)  # One save before the end, so a resume starts there.
+RUNS = {**FACTORS, **DIAGNOSTICS, "check20": CHECK20}
 
 
 def screen_config(name: str) -> Dict[str, object]:
-    config = {**CONTROL, **FACTORS[name]}
+    config = {**CONTROL, **RUNS[name]}
     if config["sft_data"] is None or config["max_new_tokens"] is None:
         raise SystemExit(f"Screen {name} is not ready: T98 phase B has not fixed its data file and settings yet.")
     return config
@@ -63,6 +80,10 @@ def screen_config(name: str) -> Dict[str, object]:
 
 def train_run_id(name: str) -> str:
     return f"m3-m32-{name}-seed42"
+
+
+def evaluation_dir(root: Path, name: str) -> Path:
+    return root / "runs" / f"m5-eval-m32-{name}-seed42"
 
 
 def training_dir(root: Path, name: str) -> Path:
@@ -81,29 +102,42 @@ def training_env(config: Dict[str, object], root: Path) -> Dict[str, str]:
 
 
 def evaluation_args(name: str, config: Dict[str, object], root: Path, checkpoint: Path) -> List[str]:
-    return ["--run-dir", str(root / "runs" / f"m5-eval-m32-{name}-seed42"), "--baseline", "b4",
+    sprime = ["--sprime-file", str(root / str(config["sprime_file"]))] if config["schema_mode"] == "sprime" else []
+    return ["--run-dir", str(evaluation_dir(root, name)), "--baseline", "b4",
             "--split", str(config["split"]), "--checkpoint", str(checkpoint),
-            "--schema-mode", str(config["schema_mode"]), "--sprime-file", str(root / str(config["sprime_file"])),
+            "--schema-mode", str(config["schema_mode"]), *sprime,
             "--data-dir", str(root / "data"), "--prompt-format", str(config["prompt_format"]),
             "--seed", str(config["seed"]), "--base-weights", str(config["base_weights"]),
             "--max-prompt-length", str(config["max_prompt_length"]), "--max-new-tokens", str(config["max_new_tokens"])]
 
 
-def claim_run(run_dir: Path, record: Dict[str, object]) -> None:
-    """The first launch fixes commit and configuration of a run id; a later one must match them."""
+def launch_record(name: str, config: Dict[str, object], provenance: Dict[str, object]) -> Dict[str, object]:
+    return {"screen": name, "config": config, "commit": provenance["commit"], "code_hash": provenance["code_hash"]}
+
+
+def changed_keys(path: Path, record: Dict[str, object]) -> List[str]:
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    return sorted(k for k in {*saved, *record} if saved.get(k) != record.get(k))
+
+
+@contextlib.contextmanager
+def claim_run(run_dir: Path, record: Dict[str, object], *more: Path) -> Iterator[None]:
+    """The first launch fixes commit and configuration of a run id; a later one must match them.
+
+    Owns run_dir and the folders in `more` for the block; nothing is written before every check passed."""
     path = run_dir / "screen.json"
-    if path.exists():
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        changed = sorted(k for k in {*saved, *record} if saved.get(k) != record.get(k))
-        if changed:
-            raise SystemExit(f"Refusing {run_dir}: it was started with another {', '.join(changed)}. "
-                             "Restore that code or use a new run id.")
-        return
-    if any(run_dir.glob("launch-*.json")):
+    first = not path.exists()
+    changed = [] if first else changed_keys(path, record)
+    if changed:
+        raise SystemExit(f"Refusing {run_dir}: it was started with another {', '.join(changed)}. "
+                         "Restore that code or use a new run id.")
+    if first and any(run_dir.glob("launch-*.json")):
         raise SystemExit(f"Refusing {run_dir}: it holds a run that this command did not start.")
-    run_dir.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as f:
-        json.dump(record, f, indent=2)
+    with owned([run_dir, *more]):
+        if first:
+            with path.open("x", encoding="utf-8") as f:
+                json.dump(record, f, indent=2)
+        yield
 
 
 def read_metrics(out: Path) -> List[Dict[str, object]]:
@@ -130,47 +164,145 @@ def finished_checkpoint(out: Path, max_steps: object) -> Optional[Path]:
     return checkpoint
 
 
-def start_checkpoint(name: str, config: Dict[str, object], root: Path) -> Optional[str]:
+def control_checkpoint(name: str, config: Dict[str, object], root: Path, provenance: Dict[str, object]) -> Path:
+    """Final checkpoint of the control that `name` builds on: finished, same code, same configuration."""
+    checkpoint = finished_checkpoint(training_dir(root, "control"), CONTROL["max_steps"])
+    if checkpoint is None:
+        raise SystemExit(f"{name} needs the control, which is not finished in {root}. Run it after the control.")
+    path = root / "runs" / train_run_id("control") / "screen.json"
+    if not path.exists():
+        raise SystemExit(f"Refusing {name}: {path} is missing, so the control cannot be traced to its code.")
+    expected = {**config, **{key: CONTROL[key] for key in RUNS[name]}}  # The configuration without its own factor.
+    changed = changed_keys(path, launch_record("control", expected, provenance))
+    if changed:
+        raise SystemExit(f"Refusing {name}: the control was trained with another {', '.join(changed)}. "
+                         f"Run {name} from the commit written in {path}.")
+    return checkpoint
+
+
+def start_checkpoint(name: str, config: Dict[str, object], root: Path, control: Optional[Path] = None) -> Optional[str]:
     """Explicit checkpoint for a first launch; None when run_stage decides (own checkpoint, or step 0)."""
     out = training_dir(root, name)
     if has_checkpoint(out):
         return None
     if any(r.get("optimizer_updated") and r["step"] % config["save_steps"] == 0 for r in read_metrics(out)):
         raise SystemExit(f"{out} trained past a save but holds no checkpoint; refusing a silent restart. Report it.")
-    if config["start_from"] is None:
-        return None
-    source = finished_checkpoint(training_dir(root, str(config["start_from"])), CONTROL["max_steps"])
-    if source is None:
-        raise SystemExit(f"Screen {name} continues from {config['start_from']}, which is not finished in {root}.")
-    return str(source)
+    return str(control) if control else None
+
+
+def evaluate_checkpoint(name: str, config: Dict[str, object], root: Path, checkpoint: Path,
+                        evaluate: Callable[[List[str]], None]) -> Path:
+    """Runs the evaluation unless it is finished. Returns the folder with the evaluation files."""
+    folder = str(config["schema_mode"]) + ("_fp16" if config["base_weights"] == "fp16" else "")
+    results = evaluation_dir(root, name) / str(config["split"]) / folder
+    if not (results / "cost.json").exists():  # Written last.
+        if (results / "predictions.jsonl").exists():
+            raise SystemExit(f"{results} was cut while the result files were written; stop and report.")
+        print(f"SCREEN {name}: evaluating {checkpoint}", flush=True)
+        check_owner()
+        evaluate(evaluation_args(name, config, root, checkpoint))
+    return results
 
 
 def run_screen(name: str, config: Dict[str, object], root: Path, provenance: Dict[str, object],
                train: Callable[[str, Dict[str, str]], None], evaluate: Callable[[List[str]], None]) -> Path:
     """Training, then evaluation; finished parts are skipped. Returns the folder with the evaluation files."""
     run_dir, out = root / "runs" / train_run_id(name), training_dir(root, name)
-    claim_run(run_dir, {"screen": name, "config": config,
-                        "commit": provenance["commit"], "code_hash": provenance["code_hash"]})
-    checkpoint = finished_checkpoint(out, config["max_steps"])
-    if checkpoint is None:
-        env, source = training_env(config, root), start_checkpoint(name, config, root)
-        if source:
-            env["RESUME_FROM_CHECKPOINT"] = source
-        print(f"SCREEN {name}: training,", f"from {source}" if source else
-              "resuming the newest checkpoint" if has_checkpoint(out) else "from step 0", flush=True)
-        train(train_run_id(name), env)
+    control = control_checkpoint(name, config, root, provenance) if config["start_from"] else None
+    with claim_run(run_dir, launch_record(name, config, provenance), evaluation_dir(root, name)):
         checkpoint = finished_checkpoint(out, config["max_steps"])
         if checkpoint is None:
-            raise SystemExit(f"Training of {name} ended before step {config['max_steps']}; read the executed notebook.")
-    args = evaluation_args(name, config, root, checkpoint)
-    results = Path(args[1]) / str(config["split"]) / str(config["schema_mode"])
-    if not (results / "cost.json").exists():  # Written last.
-        if (results / "predictions.jsonl").exists():
-            raise SystemExit(f"{results} was cut while the result files were written; stop and report.")
-        print(f"SCREEN {name}: evaluating {checkpoint}", flush=True)
-        evaluate(args)
+            env, source = training_env(config, root), start_checkpoint(name, config, root, control)
+            if source:
+                env["RESUME_FROM_CHECKPOINT"] = source
+            print(f"SCREEN {name}: training,", f"from {source}" if source else
+                  "resuming the newest checkpoint" if has_checkpoint(out) else "from step 0", flush=True)
+            check_owner()
+            train(train_run_id(name), env)
+            checkpoint = finished_checkpoint(out, config["max_steps"])
+            if checkpoint is None:
+                raise SystemExit(f"Training of {name} ended before step {config['max_steps']}; "
+                                 "read the executed notebook.")
+        results = evaluate_checkpoint(name, config, root, checkpoint, evaluate)
     print(f"SCREEN_DONE {name} {results}", flush=True)
     return results
+
+
+def run_diagnostic(name: str, config: Dict[str, object], root: Path, provenance: Dict[str, object],
+                   evaluate: Callable[[List[str]], None]) -> Path:
+    """One evaluation of the finished control in its own folder; the control is only read."""
+    checkpoint = control_checkpoint(name, config, root, provenance)
+    with claim_run(evaluation_dir(root, name), launch_record(name, config, provenance)):
+        results = evaluate_checkpoint(name, config, root, checkpoint, evaluate)
+    label = "ORACLE upper bound, never a system result: " if config["schema_mode"] == "gold_tables" else ""
+    print(f"DIAGNOSTIC_DONE {name} {label}{results}", flush=True)
+    return results
+
+
+def check_resume_log(out: Path, config: Dict[str, object]) -> str:
+    """Reads from the training log that the last training launch started from the save, on the expected rows."""
+    launches: List[Dict[str, object]] = []
+    for row in read_metrics(out):
+        if row.get("event") == "config":
+            launches.append(dict(row["config"], steps=[]))
+        elif row.get("optimizer_updated") and launches:
+            launches[-1]["steps"].append(row["step"])
+    save, rows = config["save_steps"], (config["expected_rows"], config["dropped_rows"])
+    first = next((launch["steps"][0] for launch in reversed(launches) if launch["steps"]), None)
+    if first != save + 1:
+        raise SystemExit(f"CHECK20_FAILED: the last launch started at step {first}, not at {save + 1} after "
+                         f"checkpoint-{save}. Do not start the control; report {out}.")
+    seen = {(launch["examples"], launch["dropped_overlength"]) for launch in launches}
+    if seen != {rows}:
+        raise SystemExit(f"CHECK20_FAILED: rows kept / dropped {sorted(seen)}, expected {rows}. "
+                         f"Do not start the control; report {out}.")
+    return (f"stopped after checkpoint-{save}, resumed at step {first} in a new process, finished step "
+            f"{config['max_steps']}; rows {rows[0]} kept / {rows[1]} dropped")
+
+
+def run_check20(config: Dict[str, object], root: Path, provenance: Dict[str, object], train: Callable[..., None]) -> None:
+    """Trains past the first save, kills the training, resumes it in a new process and checks the training log."""
+    run_id, out, save = train_run_id("check20"), training_dir(root, "check20"), config["save_steps"]
+    saved = out / f"checkpoint-{save}" / "COMPLETE"
+
+    def past_save() -> bool:
+        return saved.is_file() and any(r.get("optimizer_updated") and r["step"] > save for r in read_metrics(out))
+
+    with claim_run(root / "runs" / run_id, launch_record("check20", config, provenance)):
+        if finished_checkpoint(out, config["max_steps"]) is None:
+            if not saved.is_file():  # Else an earlier launch was stopped after the save, by this command or by Colab.
+                print(f"CHECK20: training from step 0, will be killed after checkpoint-{save}", flush=True)
+                check_owner()
+                train(run_id, training_env(config, root), past_save)
+            print("CHECK20: resuming the newest checkpoint in a new process", flush=True)
+            check_owner()
+            train(run_id, training_env(config, root))
+            if finished_checkpoint(out, config["max_steps"]) is None:
+                raise SystemExit(f"CHECK20_FAILED: training ended before step {config['max_steps']}; report {out}.")
+        proof = check_resume_log(out, config)
+    print(f"CHECK20_OK {run_id}: {proof}", flush=True)
+
+
+def run_and_kill(command: List[str], ready: Callable[[], bool]) -> None:
+    """Kills the command and all its children, without cleanup, as soon as ready() holds: a cut session."""
+    import psutil
+    process = subprocess.Popen(command, cwd=str(REPO))
+    try:
+        while process.poll() is None and not ready():
+            time.sleep(1)
+        code = process.poll()
+    finally:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            parent = psutil.Process(process.pid)
+            tree = [parent, *parent.children(recursive=True)]  # The notebook kernel has its own process group.
+            for member in tree:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    member.kill()
+            psutil.wait_procs(tree, timeout=60)
+        process.wait()
+    if code is not None:
+        raise SystemExit(f"Training ended by itself (exit code {code}) before the planned stop; read the output above.")
+    print("Training killed on purpose after the save.", flush=True)
 
 
 def check_inputs(config: Dict[str, object], root: Path) -> None:
@@ -185,11 +317,15 @@ def check_inputs(config: Dict[str, object], root: Path) -> None:
             raise SystemExit(f"{path} differs from the frozen sha256; stop and report.")
 
 
-def colab_train(root: Path) -> Callable[[str, Dict[str, str]], None]:
-    def train(run_id: str, env: Dict[str, str]) -> None:
+def colab_train(root: Path) -> Callable[..., None]:
+    def train(run_id: str, env: Dict[str, str], stop: Optional[Callable[[], bool]] = None) -> None:
         pairs = [arg for key, value in env.items() for arg in ("--set", f"{key}={value}")]
-        subprocess.run([sys.executable, str(REPO / "scripts" / "colab" / "run_stage.py"), "--stage", "sft",
-                        "--run-id", run_id, "--drive-root", str(root), *pairs], check=True, cwd=str(REPO))
+        command = [sys.executable, str(REPO / "scripts" / "colab" / "run_stage.py"), "--stage", "sft",
+                   "--run-id", run_id, "--drive-root", str(root), *pairs]
+        if stop:
+            run_and_kill(command, stop)
+        else:
+            subprocess.run(command, check=True, cwd=str(REPO))
     return train
 
 
@@ -211,9 +347,11 @@ class SimulatedCut(Exception):
 def tiny_config(config: Dict[str, object]) -> Dict[str, object]:
     """Same factors, a few steps: 838 becomes 4, 1,676 becomes 8, warm-up 42 becomes 1."""
     steps = config["max_steps"]
-    return dict(config, sft_data="sft.jsonl", sprime_file="s_prime.jsonl", expected_rows=8, accumulation=2, save_steps=2,
+    tiny = dict(config, sft_data="sft.jsonl", sprime_file="s_prime.jsonl", expected_rows=8, accumulation=2, save_steps=2,
                 max_steps=steps if steps == "epoch" else int(steps) * 4 // 838, warmup_steps=min(1, config["warmup_steps"]),
                 max_new_tokens=8)
+    # check20 keeps its shape: one save, halfway.
+    return dict(tiny, max_steps=6, save_steps=3, dropped_rows=0) if "dropped_rows" in config else tiny
 
 
 def tiny_model():
@@ -230,6 +368,36 @@ def tiny_model():
                                         num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)), tokenizer
 
 
+def tiny_train(root: Path, run_id: str, env: Dict[str, str], wrap: Callable[[Callable], Callable]) -> None:
+    """Notebook 02 with the tiny model; `wrap` wraps its forward pass, to cut the training."""
+    from unittest.mock import patch
+    from src.training.train_sft_generator import optional_training_kwargs, run_sft_training
+    model, tokenizer = tiny_model()
+    model.forward = wrap(model.forward)
+    out = root / "runs" / run_id / "train" / "sft_jepa_3b"
+    resume = env.get("RESUME_FROM_CHECKPOINT") or ("latest" if has_checkpoint(out) else "none")
+    with patch.dict(os.environ, env):
+        run_sft_training(data_path=env["SFT_DATA"], output_dir=str(out), model=model, tokenizer=tokenizer,
+                         device="cpu", max_steps=env["MAX_STEPS"], max_length=int(env["MAX_LENGTH"]),
+                         save_steps=int(env["SAVE_STEPS"]), seed=int(env["SEED"]),
+                         gradient_accumulation_steps=int(env["GRAD_ACCUM"]), lambda_jepa=float(env["LAMBDA_JEPA"]),
+                         resume_from_checkpoint=resume, **optional_training_kwargs(env))
+
+
+def tiny_train_process(root: str, run_id: str, env: str, hang: str) -> None:
+    """One training process of the check20 CPU check; `hang` makes it wait, after a step past the save, to be killed."""
+    settings, calls = json.loads(env), []
+
+    def wrap(forward: Callable) -> Callable:
+        def wrapped(*args, **kwargs):
+            calls.append(1)
+            if hang and len(calls) > (int(settings["SAVE_STEPS"]) + 1) * int(settings["GRAD_ACCUM"]):
+                time.sleep(600)
+            return forward(*args, **kwargs)
+        return wrapped
+    tiny_train(Path(root), run_id, settings, wrap)
+
+
 def cpu_check(name: str) -> None:
     """The real flow, trainer and evaluation on a tiny model, with one cut in training and one in evaluation."""
     import sqlite3
@@ -241,8 +409,7 @@ def cpu_check(name: str) -> None:
         sys.modules["resource"] = types.ModuleType("resource")
     from scripts.eval_generator_only import parse_args, run_eval_generator_only
     from src.evaluation import generator_only
-    from src.training.train_sft_generator import optional_training_kwargs, run_sft_training
-    cuts = {"train", "evaluate"}
+    cuts = {"train", "evaluate"} if name in FACTORS else {"evaluate"} if name in DIAGNOSTICS else set()
 
     def cut_once(part: str, call: Callable, at: int) -> Callable:
         calls = []
@@ -255,17 +422,13 @@ def cpu_check(name: str) -> None:
             return call(*args, **kwargs)
         return wrapped
 
-    def train(run_id: str, env: Dict[str, str]) -> None:
-        model, tokenizer = tiny_model()
-        model.forward = cut_once("train", model.forward, 6)  # After the first save of this launch.
-        out = root / "runs" / run_id / "train" / "sft_jepa_3b"
-        resume = env.get("RESUME_FROM_CHECKPOINT") or ("latest" if has_checkpoint(out) else "none")
-        with patch.dict(os.environ, env):
-            run_sft_training(data_path=env["SFT_DATA"], output_dir=str(out), model=model, tokenizer=tokenizer,
-                             device="cpu", max_steps=env["MAX_STEPS"], max_length=int(env["MAX_LENGTH"]),
-                             save_steps=int(env["SAVE_STEPS"]), seed=int(env["SEED"]),
-                             gradient_accumulation_steps=int(env["GRAD_ACCUM"]), lambda_jepa=float(env["LAMBDA_JEPA"]),
-                             resume_from_checkpoint=resume, **optional_training_kwargs(env))
+    def train(run_id: str, env: Dict[str, str], stop: Optional[Callable[[], bool]] = None) -> None:
+        if name == "check20":  # Real processes, really killed.
+            code = "import sys; from scripts.colab.run_screen import tiny_train_process; tiny_train_process(*sys.argv[1:])"
+            command = [sys.executable, "-c", code, str(root), run_id, json.dumps(env), "1" if stop else ""]
+            run_and_kill(command, stop) if stop else subprocess.run(command, check=True, cwd=str(REPO))
+        else:  # The cut comes after the first save of this launch.
+            tiny_train(root, run_id, env, lambda forward: cut_once("train", forward, 6))
 
     def evaluate(argv: List[str]) -> None:
         args = parse_args([*argv, "--db-dir", str(root)])
@@ -273,10 +436,11 @@ def cpu_check(name: str) -> None:
         generate = generator_only.make_hf_generate_fn(type(model).from_pretrained(args.checkpoint), tokenizer,
                                                       args.prompt_format, args.max_prompt_length, args.max_new_tokens)
         data = root / "data" / "retrieval_dev.jsonl"
-        with patch.multiple(generator_only, CAL_A_SIZE=4, CAL_A_SHA256=generator_only.sha256_file(data)):
+        with patch.multiple(generator_only, CAL_A_SIZE=size, CAL_A_SHA256=generator_only.sha256_file(data)):
             run_eval_generator_only(args, generate_fn=cut_once("evaluate", generate, 3))
 
     config = tiny_config(screen_config(name))
+    size = 662 if name in DIAGNOSTICS else 4  # The cal-A 300 sample is defined on the full file only.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "data").mkdir()
@@ -286,30 +450,36 @@ def cpu_check(name: str) -> None:
         row = dict(db_id="tiny", evidence="", schema="CREATE TABLE t(x);", SQL="SELECT COUNT(*) FROM t")
         for path, rows in {
             root / "sft.jsonl": [dict(row, question=f"Train {i}?") for i in range(8)],
-            root / "data" / "retrieval_dev.jsonl": [dict(row, question=f"Test {i}?") for i in range(4)],
-            root / "s_prime.jsonl": [dict(question_id=f"retrieval_dev:{i}", db_id="tiny", tables=["t"]) for i in range(4)],
+            root / "data" / "retrieval_dev.jsonl": [dict(row, question=f"Test {i}?") for i in range(size)],
+            root / "s_prime.jsonl": [dict(question_id=f"retrieval_dev:{i}", db_id="tiny", tables=["t"]) for i in range(size)],
         }.items():
             path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
         with patch.dict(CONTROL, max_steps=4), patch.dict(os.environ, CHECKPOINT_SYNC_ENABLED="0"):
-            if config["start_from"]:
+            if name == "check20":
+                for _ in range(2):  # The second time it only reads the log again.
+                    run_check20(config, root, code_provenance(), train)
+                print("CPU_CHECK_OK check20 (tiny random model: not a result)", flush=True)
+                return
+            if config["start_from"] or name in DIAGNOSTICS:
                 kept, cuts = cuts, set()
                 run_screen("control", tiny_config(screen_config("control")) | {"max_steps": 4}, root,
-                           code_provenance(), train, evaluate)
+                           code_provenance(), train, lambda argv: None)
                 cuts = kept
             for _ in range(3):
                 try:
-                    results = run_screen(name, config, root, code_provenance(), train, evaluate)
+                    results = (run_diagnostic(name, config, root, code_provenance(), evaluate) if name in DIAGNOSTICS
+                               else run_screen(name, config, root, code_provenance(), train, evaluate))
                 except SimulatedCut as cut:
                     print(f"CPU_CHECK simulated cut in {cut}; same command again", flush=True)
             meta = json.loads((results / "meta.json").read_text(encoding="utf-8"))
         assert not cuts, f"no cut happened in {cuts}"
-        assert len((results / "predictions.jsonl").read_text(encoding="utf-8").splitlines()) == 4
+        assert len((results / "predictions.jsonl").read_text(encoding="utf-8").splitlines()) == min(size, 300)
         print(f"CPU_CHECK_OK {name} {Path(meta['checkpoint']).name} (tiny random model: not a result)", flush=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--screen", required=True, choices=list(FACTORS))
+    parser.add_argument("--screen", required=True, choices=list(RUNS), help="a screen, or one of the three names above")
     parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
     parser.add_argument("--cpu-check", action="store_true", help="tiny model in a temporary folder; writes nothing to Drive")
     args = parser.parse_args()
@@ -322,7 +492,12 @@ def main() -> None:
     if provenance["dirty"]:
         raise SystemExit("Refusing a dirty working tree: a screen must be traceable to a commit.")
     check_inputs(config, root)
-    run_screen(args.screen, config, root, provenance, colab_train(root), colab_evaluate)
+    if args.screen == "check20":
+        run_check20(config, root, provenance, colab_train(root))
+    elif args.screen in DIAGNOSTICS:
+        run_diagnostic(args.screen, config, root, provenance, colab_evaluate)
+    else:
+        run_screen(args.screen, config, root, provenance, colab_train(root), colab_evaluate)
 
 
 if __name__ == "__main__":

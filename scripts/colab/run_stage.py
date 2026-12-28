@@ -211,6 +211,9 @@ def main():
     if not args.run_id:
         raise SystemExit("--run-id is required for training and evaluation stages")
 
+    sys.path.insert(0, str(REPO))
+    from src.training.run_owner import check_owner
+    check_owner()  # Rebuilding the databases takes minutes; run_screen may have lost the run meanwhile.
     run_dir = Path(args.drive_root) / "runs" / args.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     env = build_env(args.stage, args.drive_root, args.run_id, parse_overrides(args.set), has_checkpoint(run_dir))

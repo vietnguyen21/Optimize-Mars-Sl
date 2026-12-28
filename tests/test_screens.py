@@ -7,16 +7,19 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import patch
 
 from scripts.colab import run_screen as rs
 from scripts.colab.run_stage import build_env, parse_overrides
+from src.training import run_owner
 from src.training import train_sft_generator as trainer
 from src.training.runtime import build_prompt, check_prompt_format, load_causal_model
 from src.training.train_sft_generator import (CompletionOnlyDataCollator, cosine_warmup_factor,
@@ -202,6 +205,13 @@ class TestRunScreen(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def trace(self, **changes):
+        """screen.json of a control trained by this code."""
+        record = dict(screen="control", config=rs.screen_config("control"), **self.PROVENANCE)
+        path = self.root / "runs" / "m3-m32-control-seed42" / "screen.json"
+        path.write_text(json.dumps(dict(record, **changes)))
+        return path
+
     def finish(self, name, steps):
         out = rs.training_dir(self.root, name)
         (out / f"checkpoint-{steps}").mkdir(parents=True, exist_ok=True)
@@ -245,6 +255,7 @@ class TestRunScreen(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "not finished"):
             self.run_screen("epoch2")
         self.finish("control", 838)
+        self.trace()
         seen = []
 
         def cut(run_id, env):
@@ -259,6 +270,158 @@ class TestRunScreen(unittest.TestCase):
             self.finish("epoch2", 1676)
         self.run_screen("epoch2", train=rest, evaluate=self.evaluate)
         self.assertEqual(seen, [str(rs.training_dir(self.root, "control") / "checkpoint-838"), None])
+
+    def diagnostic(self, name, evaluate=None):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            rs.run_diagnostic(name, rs.screen_config(name), self.root, self.PROVENANCE, evaluate)
+        return output.getvalue()
+
+    def test_an_untraceable_or_different_control_is_refused(self):
+        self.finish("control", 838)
+        starts = [lambda: self.run_screen("epoch2"), lambda: self.diagnostic("fp16"), lambda: self.diagnostic("gold_tables")]
+        for start in starts:
+            with self.assertRaisesRegex(SystemExit, "screen.json is missing"):
+                start()
+        for changes, message in ((dict(commit="c2"), "another commit"), (dict(code_hash="h2"), "another code_hash"),
+                                 (dict(config=dict(rs.screen_config("control"), lora_rank=8)), "another config")):
+            self.trace(**changes)
+            for start in starts:
+                with self.assertRaisesRegex(SystemExit, message):
+                    start()
+        self.assertEqual([p.name for p in (self.root / "runs").iterdir()], ["m3-m32-control-seed42"])
+
+    def test_diagnostics_evaluate_the_finished_control_in_their_own_folder(self):
+        for name in rs.DIAGNOSTICS:
+            with self.assertRaisesRegex(SystemExit, "not finished"):
+                self.diagnostic(name)
+        self.finish("control", 838)
+        self.trace()
+        (self.root / "runs" / "m5-eval-m32-control-seed42").mkdir()
+        controls = [self.root / "runs" / f"{stage}-control-seed42" for stage in ("m3-m32", "m5-eval-m32")]
+        before, seen = [tree(path) for path in controls], {}
+
+        def evaluate(args):
+            options = dict(zip(args[::2], args[1::2]))
+            folder = options["--schema-mode"] + ("_fp16" if options["--base-weights"] == "fp16" else "")
+            results = Path(options["--run-dir"], options["--split"], folder)
+            results.mkdir(parents=True)
+            (results / "cost.json").write_text("{}")
+            seen[Path(options["--run-dir"]).name] = options
+        outputs = {name: self.diagnostic(name, evaluate) for name in rs.DIAGNOSTICS}
+        self.diagnostic("fp16")  # Finished: not evaluated again.
+        self.assertEqual([tree(path) for path in controls], before)
+        fp16, gold = seen["m5-eval-m32-fp16-seed42"], seen["m5-eval-m32-gold_tables-seed42"]
+        self.assertEqual([[o[k] for k in ("--split", "--base-weights", "--schema-mode", "--prompt-format")] for o in (fp16, gold)],
+                         [["cal_a300", "fp16", "sprime", "v2"], ["cal_a300", "nf4", "gold_tables", "v2"]])
+        self.assertTrue(all(o["--checkpoint"].endswith("checkpoint-838") for o in (fp16, gold)))
+        self.assertIn("ORACLE", outputs["gold_tables"])
+        self.assertNotIn("ORACLE", outputs["fp16"])
+
+    def check20(self, *launches):
+        """Runs the check with a training that logs these steps per launch; returns the last line and the stops asked for."""
+        config, out, stops, todo = rs.screen_config("check20"), rs.training_dir(self.root, "check20"), [], list(launches)
+
+        def train(run_id, env, stop=None):
+            steps, rows = todo.pop(0)
+            self.assertEqual((run_id, env["MAX_STEPS"], env["SAVE_STEPS"]), ("m3-m32-check20-seed42", "20", "10"))
+            out.mkdir(parents=True, exist_ok=True)
+            with (out / "metrics.jsonl").open("a") as f:
+                f.write(json.dumps(dict(event="config", config=dict(examples=rows[0], dropped_overlength=rows[1]))) + "\n")
+                for step in steps:
+                    f.write(json.dumps(dict(step=step, optimizer_updated=True)) + "\n")
+                    if step % 10 == 0:
+                        (out / f"checkpoint-{step}").mkdir(exist_ok=True)
+                        (out / f"checkpoint-{step}" / "COMPLETE").write_text("complete")
+                if 20 in steps:
+                    f.write(json.dumps(dict(event="finished", optimizer_steps=20)) + "\n")
+            stops.append(stop and stop())
+            if stop is None and 20 not in steps:
+                raise RuntimeError("cut")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            rs.run_check20(config, self.root, self.PROVENANCE, train)
+        return output.getvalue().splitlines()[-1], stops
+
+    def test_check20_differs_from_the_control_only_in_its_length(self):
+        control, check = rs.screen_config("control"), rs.screen_config("check20")
+        self.assertEqual({k: v for k, v in check.items() if control.get(k) != v},
+                         dict(max_steps=20, save_steps=10, dropped_rows=942))
+
+    def test_check20_stops_resumes_and_reports(self):
+        rows = (6697, 942)
+        line, stops = self.check20((range(1, 12), rows), (range(11, 21), rows))
+        self.assertEqual(stops, [True, None])
+        self.assertEqual(line, "CHECK20_OK m3-m32-check20-seed42: stopped after checkpoint-10, resumed at step 11 in a new "
+                               "process, finished step 20; rows 6697 kept / 942 dropped")
+        self.assertEqual(self.check20()[0], line)  # Finished: only the log is read again.
+        self.assertEqual([p.name for p in (self.root / "runs").iterdir()], ["m3-m32-check20-seed42"])
+
+    def test_check20_continues_after_a_cut_session(self):
+        rows = (6697, 942)
+        with self.assertRaisesRegex(RuntimeError, "cut"):
+            self.check20((range(1, 12), rows), (range(11, 15), rows))
+        line, stops = self.check20((range(11, 21), rows))  # No second planned stop.
+        self.assertEqual(stops, [None])
+        self.assertIn("CHECK20_OK", line)
+
+    def test_check20_fails_without_a_resume_or_on_other_rows(self):
+        rows = (6697, 942)
+        for launches, message in ((((range(1, 12), rows), (range(1, 21), rows)), "started at step 1, not at 11"),
+                                  (((range(1, 12), (6697, 941)), (range(11, 21), (6697, 941))), "expected .6697, 942.")):
+            with self.assertRaisesRegex(SystemExit, "CHECK20_FAILED.*" + message):
+                self.check20(*launches)
+            shutil.rmtree(self.root / "runs")
+
+    def test_planned_stop_kills_children_and_reports_an_early_end(self):
+        code = ("import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], "
+                "start_new_session=True); open(sys.argv[1], 'w').write(str(p.pid)); time.sleep(600)")
+        pid_file = self.root / "pid"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rs.run_and_kill([sys.executable, "-c", code, str(pid_file)],
+                            lambda: pid_file.exists() and pid_file.read_text() != "")
+            import psutil
+            self.assertFalse(psutil.pid_exists(int(pid_file.read_text()))
+                             and psutil.Process(int(pid_file.read_text())).status() != psutil.STATUS_ZOMBIE)
+            with self.assertRaisesRegex(SystemExit, "exit code 3"):
+                rs.run_and_kill([sys.executable, "-c", "raise SystemExit(3)"], lambda: False)
+
+    def owner(self, folder, **changes):
+        path = self.root / "runs" / folder / "owner.json"
+        if changes:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(dict(dict(session="other", launch="other", heartbeat=time.time()), **changes)))
+        return json.loads(path.read_text())
+
+    def test_both_folders_are_owned_and_a_live_session_keeps_others_out(self):
+        def train(run_id, env):
+            owners = [self.owner(f"{stage}-control-seed42") for stage in ("m3-m32", "m5-eval-m32")]
+            self.assertEqual(owners[0]["launch"], owners[1]["launch"])
+            self.assertEqual(set(owners[0]), {"session", "launch", "heartbeat"})
+            run_owner.check_owner()
+            self.finish("control", 838)
+        self.run_screen(train=train, evaluate=self.evaluate)
+        self.run_screen()  # The same session may rerun at once.
+        for folder in ("m3-m32-control-seed42", "m5-eval-m32-control-seed42"):
+            mine = self.owner(folder)
+            self.owner(folder, heartbeat=time.time() - 1000)
+            before = tree(self.root)
+            with self.assertRaisesRegex(SystemExit, "REFUSED: another session .* wait 4 minutes and run the same command"):
+                self.run_screen()
+            self.assertEqual(tree(self.root), before)
+            self.owner(folder, **mine)
+
+    def test_a_silent_session_is_taken_over_and_resumed(self):
+        self.finish("control", 838)
+        self.owner("m3-m32-control-seed42", heartbeat=time.time() - 1201)
+        self.run_screen(evaluate=self.evaluate)
+        self.assertEqual(self.owner("m3-m32-control-seed42")["session"], run_owner.session_id())
+
+    def test_no_evaluation_starts_after_the_run_was_lost(self):
+        def train(run_id, env):
+            self.finish("control", 838)
+            self.owner("m3-m32-control-seed42", launch="newer")
+        with self.assertRaisesRegex(run_owner.OwnershipLost, "newer launch"):
+            self.run_screen(train=train, evaluate=lambda args: self.fail("evaluation started"))
+        self.assertEqual(self.owner("m3-m32-control-seed42")["launch"], "newer")
 
     def test_lost_checkpoint_never_restarts_silently(self):
         out = rs.training_dir(self.root, "control")
@@ -289,13 +452,63 @@ class TestRunScreen(unittest.TestCase):
             import tokenizers, transformers  # noqa: F401,E401
         except ImportError:
             self.skipTest("Transformers required")
-        for name, last in (("epoch2", 8), ("len3072", 4)):
+        for name, last, cuts in (("epoch2", 8, 2), ("len3072", 4, 2), ("gold_tables", 4, 1), ("check20", None, 0)):
             result = subprocess.run([sys.executable, str(REPO / "scripts" / "colab" / "run_screen.py"), "--screen", name,
                                      "--cpu-check"], capture_output=True, text=True, encoding="utf-8", cwd=REPO,
                                     env=dict(os.environ, PYTHONIOENCODING="utf-8"))
             self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-            self.assertEqual(result.stdout.count("simulated cut"), 2)
-            self.assertIn(f"CPU_CHECK_OK {name} checkpoint-{last}", result.stdout)
+            self.assertEqual(result.stdout.count("simulated cut"), cuts)
+            self.assertIn(f"CPU_CHECK_OK {name} " + (f"checkpoint-{last}" if last else ""), result.stdout)
+            self.assertEqual("Training killed on purpose" in result.stdout, name == "check20")
+
+
+class TestRunOwner(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+
+    def write(self, **changes):
+        path = self.folder / "owner.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), **changes)))
+
+    def test_check_does_nothing_outside_a_launch(self):
+        self.assertNotIn(run_owner.ENV, os.environ)
+        run_owner.check_owner()
+
+    def test_heartbeat_is_refreshed_but_never_over_a_newer_launch(self):
+        with patch.object(run_owner, "BEAT_S", 0.02), contextlib.redirect_stdout(io.StringIO()), \
+                run_owner.owned([self.folder]):
+            self.write(heartbeat=time.time() - 600)
+            deadline = time.time() + 20
+            while run_owner._read(self.folder)[2] < time.time() - 300 and time.time() < deadline:
+                time.sleep(0.05)
+            run_owner.check_owner()
+            deadline = time.time() + 20  # A heartbeat already past its check may still land once.
+            while run_owner._read(self.folder)[1] != "newer" and time.time() < deadline:
+                self.write(launch="newer")
+                time.sleep(0.2)
+            with self.assertRaisesRegex(run_owner.OwnershipLost, "newer launch"):
+                run_owner.check_owner()
+        self.assertEqual(run_owner._read(self.folder)[1], "newer")
+
+    def test_a_silent_launch_stops_itself(self):
+        with run_owner.owned([self.folder]):
+            self.write(heartbeat=time.time() - run_owner.STALE_S - 1)
+            with self.assertRaisesRegex(run_owner.OwnershipLost, "no heartbeat"):
+                run_owner.check_owner()
+            (self.folder / "owner.json").write_text("")
+            with self.assertRaisesRegex(run_owner.OwnershipLost, "cannot read"):
+                run_owner.check_owner(attempts=1)
+
+    def test_torn_owner_file_counts_by_its_time(self):
+        path = self.folder / "owner.json"
+        path.write_text("{")
+        with self.assertRaisesRegex(SystemExit, "REFUSED"), run_owner.owned([self.folder]):
+            pass
+        os.utime(path, (time.time() - 1300,) * 2)
+        with contextlib.redirect_stdout(io.StringIO()), run_owner.owned([self.folder]):
+            run_owner.check_owner()
 
 
 @unittest.skipIf(torch is None, "PyTorch not installed")
@@ -403,6 +616,23 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual(orders, [expected])
         torch.testing.assert_close(second, self.train("whole", max_steps=6)[0], rtol=0, atol=0)
 
+    def test_training_stops_before_it_writes_into_a_lost_run(self):
+        real, calls, lost = trainer._optimizer_update, [], {}
+
+        def lose(*args):
+            calls.append(1)
+            if len(calls) == 3:
+                run_owner._write([self.root / "out"], "newer")
+                lost.update(tree(self.root / "out"))
+            return real(*args)
+        with run_owner.owned([self.root / "out"]), patch.object(trainer, "_optimizer_update", lose), \
+                self.assertRaisesRegex(run_owner.OwnershipLost, "newer launch"):
+            self.train(max_steps=6, save_steps=1)
+        self.assertEqual(tree(self.root / "out"), lost)
+        self.assertIn("checkpoint-2/COMPLETE", lost)
+        with run_owner.owned([self.root / "out"]):
+            self.assertEqual(self.train(max_steps=6, resume_from_checkpoint="latest")[1]["optimizer_steps"], 6)
+
     def test_other_rank_is_refused_on_resume(self):
         source = self.train(max_steps=1)[1]["checkpoint_path"]
         self.train(max_steps=2, lora_rank=16, resume_from_checkpoint=source)
@@ -491,6 +721,20 @@ class TestEvaluationOptions(unittest.TestCase):
         self.assertEqual(set(prompts), {"CREATE TABLE c(z);"})
         with self.assertRaisesRegex(ValueError, "not the reference cal-A file"):
             self.go.verified_cal_a_662(self.data)
+
+    def test_evaluation_stops_before_it_writes_into_a_lost_run(self):
+        calls = []
+
+        def generate(question, schema, evidence):
+            calls.append(1)
+            if len(calls) == 3:
+                run_owner._write([self.root / "r"], "newer")
+            return dict(sql="SELECT 0", tokens_in=1, tokens_out=1, overlength=False)
+        with run_owner.owned([self.root / "r"]), self.assertRaisesRegex(run_owner.OwnershipLost, "newer launch"):
+            self.evaluate("r", generate_fn=generate)
+        results = self.root / "r" / "cal_a300" / "full"
+        self.assertEqual(len((results / "generations.partial.jsonl").read_text().splitlines()), 2)
+        self.assertFalse((results / "predictions.jsonl").exists())
 
     def test_meta_records_the_environment(self):
         meta = self.evaluate("r", "--limit", "2")[1]

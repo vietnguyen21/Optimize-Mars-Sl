@@ -198,7 +198,9 @@ def run_eval_generator_only(
         if not args.train_data:
             raise SystemExit("--train-data is required for --split bird_dev")
 
+    from src.training.run_owner import check_owner
     from src.training.runtime import check_prompt_format, load_causal_model, seed_everything
+    check_owner()
     if generate_fn is None:
         check_prompt_format(checkpoint, args.prompt_format)  # refuse an adapter trained on another prompt
         seed_everything(args.seed)

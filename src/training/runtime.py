@@ -10,6 +10,8 @@ import time
 import tempfile
 import warnings
 
+from src.training.run_owner import check_owner
+
 
 @dataclass
 class RunConfig:
@@ -135,6 +137,7 @@ class ExperimentLogger:
             self.log(event='config', config=payload)
 
     def log(self, metrics=None, **kwargs):
+        check_owner()
         record = dict(metrics or {}, **kwargs)
         record['time_unix'] = time.time()
         with (self.output_dir / 'metrics.jsonl').open('a', encoding='utf-8') as f:
@@ -257,6 +260,7 @@ def save_checkpoint(output_dir, model, optimizer, step, *, scaler=None, schedule
     (path / 'COMPLETE').write_text('complete\n')
     if destination.exists():
         raise FileExistsError(f'Checkpoint already exists: {destination}')
+    check_owner()  # A save takes long enough to lose the run meanwhile.
     path.rename(destination)
     if sync is not None:
         sync.completed(destination, step, extra or {})
