@@ -1,6 +1,7 @@
 """T97: the run-all notebook of the 20-step check and the control, run with a fake run_screen.py (no Colab, no GPU)."""
 import ast
 import contextlib
+import importlib.util  # noqa: F401  Loaded before run_all patches sys.modules, else its patch is lost.
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -85,13 +87,22 @@ class RunAllTests(unittest.TestCase):
         git("commit", "-qm", "later commit with the notebook", "--allow-empty")
         self.origin = origin
 
-    def run_all(self, plan=None, torch="2.11.0+cu128", python="3.12.16", gpu="Tesla T4"):
-        """Runs the cells in order and stops at the first error, as Run all does. Returns (completed cells, output)."""
+    def run_all(self, plan=None, torch="2.11.0+cu128", python="3.12.16", gpu="Tesla T4", start=0, drive_error=None):
+        """Runs the cells in order and stops at the first error, as Run all does. Returns (completed cells, output).
+
+        start: first cell, for a member who starts one by hand. drive_error: the Drive call that raises."""
         (self.work / "plan.json").write_text(json.dumps(plan or PASS))
         (self.work / "version.py").write_text(f"__version__ = '{torch}'")
         self.drive = types.SimpleNamespace(mounted=0, flushed=0)
-        self.drive.mount = lambda path: setattr(self.drive, "mounted", self.drive.mounted + 1)
-        self.drive.flush_and_unmount = lambda: setattr(self.drive, "flushed", self.drive.flushed + 1)
+
+        def drive_call(name, counter):
+            def call(*args):
+                if drive_error == name:
+                    raise ValueError(f"{name} failed")
+                setattr(self.drive, counter, getattr(self.drive, counter) + 1)
+            return call
+        self.drive.mount = drive_call("mount", "mounted")
+        self.drive.flush_and_unmount = drive_call("flush_and_unmount", "flushed")
         colab = types.ModuleType("google.colab")
         colab.drive = self.drive
         google = types.ModuleType("google")
@@ -101,7 +112,7 @@ class RunAllTests(unittest.TestCase):
         with patch.dict(sys.modules, {"google": google, "google.colab": colab}), contextlib.redirect_stdout(out), \
                 patch.dict(os.environ, COLAB_RELEASE_TAG=RELEASE), patch("platform.python_version", lambda: python), \
                 patch("importlib.util.find_spec", lambda name: spec), patch("subprocess.getoutput", lambda command: gpu):
-            for source in code_cells():
+            for source in code_cells()[start:]:
                 for old, new in ((COMMIT, self.commit), (URL, self.origin.as_posix()),
                                  ("Path('/content/", f"Path('{(self.work / 'content').as_posix()}/")):
                     source = source.replace(old, new)
@@ -121,7 +132,7 @@ class RunAllTests(unittest.TestCase):
         self.assertEqual(len(lines), 1, output)
         self.assertRegex(lines[0], pattern)
 
-    def write_results(self, correct=300, metrics_ex=None):
+    def write_results(self, correct=300, metrics_ex=None, n=662, torn=b""):
         train, evaluation = (self.root / "runs" / name for name in ("m3-m32-control-seed42", "m5-eval-m32-control-seed42"))
         result = evaluation / "cal_a662" / "sprime"
         (train / "train" / "sft_jepa_3b").mkdir(parents=True)
@@ -134,9 +145,9 @@ class RunAllTests(unittest.TestCase):
         for folder, stamps in ((train, ("20261229-010203", "20261229-050607")), (evaluation, ("20261229-080910",))):
             for stamp in stamps:
                 (folder / f"launch-{stamp}.json").write_text(json.dumps(dict(started=stamp)))
-        (result / "predictions.jsonl").write_text(
-            "".join(json.dumps(dict(ex=i < correct, peak_vram_bytes=3 * 2**30)) + "\n" for i in range(662)))
-        (result / "metrics.json").write_text(json.dumps(dict(n=662, ex=metrics_ex or 100.0 * correct / 662)))
+        (result / "predictions.jsonl").write_bytes(
+            "".join(json.dumps(dict(ex=i < correct, peak_vram_bytes=3 * 2**30)) + "\n" for i in range(n)).encode() + torn)
+        (result / "metrics.json").write_text(json.dumps(dict(n=n, ex=metrics_ex or 100.0 * correct / n)))
         (result / "meta.json").write_text(json.dumps(
             dict(torch="T-meta", gpu="G-meta", runtime=dict(python="P-meta", colab_release="R-meta"))))
         (result / "cost.json").write_text("{}")
@@ -219,9 +230,11 @@ class RunAllTests(unittest.TestCase):
                 raise KeyboardInterrupt
             print(*args, **kwargs)
         self.namespace["print"] = press_stop
+        started = time.monotonic()
         passed, output = self.run_all(dict(PASS, check20=["HANG", 0]))
+        self.assertLess(time.monotonic() - started, 30)  # The fake training sleeps for 60 s.
         self.assertEqual((passed, self.calls()), (2, ["--screen check20"]))
-        self.assertStopped(output, "Run all lại")
+        self.assertStopped(output, "Disconnect and delete runtime, rồi Run all lại .*20 phút")
         psutil.wait_procs([psutil.Process(pid) for pid in pids if psutil.pid_exists(pid)], timeout=10)
         self.assertFalse(psutil.pid_exists(pids[0]))
 
@@ -234,6 +247,78 @@ class RunAllTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.namespace["watch"]("control", 838, types.SimpleNamespace(wait=lambda seconds: next(ticks)))
         self.assertIn("train: bước 2/838 | chấm: 2/662 câu", out.getvalue())
+
+    def test_a_lost_run_tells_to_close_or_wait(self):
+        folder, lost = self.work / "run", []
+        folder.mkdir()
+        owner = folder / "owner.json"
+        environment = {run_owner.ENV: json.dumps(dict(launch="mine", folders=[str(folder)]))}
+        for content in (dict(session="s", launch="other", heartbeat=time.time()),  # A newer launch.
+                        dict(session="s", launch="mine", heartbeat=0), "torn"):  # Silent for long; unreadable.
+            owner.write_text(json.dumps(content))
+            with patch.dict(os.environ, environment), self.assertRaises(run_owner.OwnershipLost) as error:
+                run_owner.check_owner(attempts=1)
+            lost.append(str(error.exception))
+        self.assertEqual(len({text[:25] for text in lost}), 3, lost)
+        for text in lost:
+            for line in (f"src.training.run_owner.OwnershipLost: {text}", f"\x1b[0;31mOwnershipLost\x1b[0m: {text}"):
+                with self.subTest(line):
+                    output = self.run_all(dict(PASS, check20=[line, 1]))[1]
+                    self.assertStopped(output, "tắt máy này.*chờ 20 phút, rồi Run all lại")
+        output = self.run_all(dict(PASS, check20=[f"heartbeat: {lost[2]}\nCUDA out of memory", 1]))[1]
+        self.assertStopped(output, "gửi Leader")
+
+    def test_another_commit_in_a_clean_clone_is_refused(self):
+        self.run_all(dict(PASS, check20=["cut", 1]))
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm",
+                        "other", "--allow-empty"], check=True)
+        real = subprocess.run
+
+        def without_checkout(command, **kwargs):
+            return real(["git", "--version"] if "checkout" in command else command, **kwargs)
+        with patch("subprocess.run", without_checkout):
+            passed, output = self.run_all()
+        self.assertEqual((passed, len(self.calls())), (1, 1))
+        self.assertStopped(output, "Disconnect and delete runtime")
+
+    def test_a_cell_started_by_hand_cannot_skip_a_failed_one(self):
+        self.write_results()
+        self.assertEqual(self.run_all(dict(PASS, check20=["CHECK20_FAILED", 1]))[0], 2)
+        for start in (3, 4):  # The control, the report.
+            passed, output = self.run_all(start=start)
+            self.assertEqual((passed, self.calls()), (0, ["--screen check20"]))
+            self.assertStopped(output, "ô phía trên chưa đạt")
+        self.assertEqual(self.run_all(gpu="")[0], 0)
+        for start in (1, 2, 3, 4):
+            passed, output = self.run_all(start=start)
+            self.assertEqual((passed, self.calls()), (0, ["--screen check20"]))
+            self.assertStopped(output, "ô phía trên chưa đạt")
+
+    def test_a_failed_mount_stops_before_the_clone(self):
+        passed, output = self.run_all(drive_error="mount")
+        self.assertEqual((passed, self.repo.exists()), (0, False))
+        self.assertStopped(output, "chưa kết nối được Drive .mount failed")
+
+    def test_a_failed_flush_is_not_reported_as_done(self):
+        self.write_results()
+        passed, output = self.run_all(drive_error="flush_and_unmount")
+        self.assertEqual(passed, 4)
+        self.assertStopped(output, "chưa lưu hết lên Drive .flush_and_unmount failed")
+        self.assertNotIn("HOÀN TẤT", output)
+
+    def test_incomplete_results_give_no_report(self):
+        torn = '{"pred_sql": "ế'.encode()[:-1]  # Cut inside a UTF-8 character.
+        self.write_results(correct=0, n=661, torn=torn)  # EX is 0 for both sizes: only the count shows it.
+        passed, output = self.run_all()
+        self.assertEqual(passed, 4)
+        self.assertStopped(output, "thiếu câu")
+        self.assertNotIn("Người chạy", output)
+
+    def test_a_line_torn_inside_a_character_is_skipped(self):
+        self.write_results(torn='{"pred_sql": "ế'.encode()[:-1])
+        passed, output = self.run_all()
+        self.assertEqual(passed, 5, output)
+        self.assertIn("300 câu đúng / 662", output)
 
     def test_results_that_disagree_give_no_report(self):
         self.write_results(metrics_ex=50.0)
