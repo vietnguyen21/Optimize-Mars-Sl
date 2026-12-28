@@ -2,12 +2,14 @@
 Runs one frozen M32 configuration on Google Colab: training (Notebook 02), then cal-A 662, greedy, with S'.
 
 Each screen changes one factor of the control. Rerunning the same command after a cut session resumes the
-training and the evaluation; another commit or configuration under the same run id is refused.
+training and the evaluation; another commit or configuration under the same run id is refused. What a cut left damaged is
+renamed to .damaged-<name>-<UTC time>, never deleted.
 Outputs: <drive-root>/runs/m3-m32-<screen>-seed42/ (training) and runs/m5-eval-m32-<screen>-seed42/ (evaluation).
 owner.json in both folders keeps a second machine out while this one is alive (src/training/run_owner.py).
 
 Three more names are not screens:
-  check20      training only: 20 steps of the control recipe, killed after the save at step 10, resumed in a new process
+  check20      training only: 20 steps of the control recipe, killed after step 12, resumed from the save at step 10 in
+               a new process; the losses of steps 11 and 12 must repeat
   fp16         evaluation only: the finished control on cal-A 300 with 16-bit base weights
   gold_tables  evaluation only: the finished control on cal-A 300 with the gold tables as schema (ORACLE, no result)
 
@@ -21,6 +23,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,6 +37,7 @@ if str(REPO) not in sys.path:
 
 from scripts.colab.run_stage import (DEFAULT_DRIVE_ROOT, DEFAULT_GENERATOR, LOCAL_DB_DIR,  # noqa: E402
                                      code_provenance, ensure_drive, has_checkpoint)
+from src.training.checkpoint_sync import verify  # noqa: E402
 from src.training.run_owner import check_owner, owned  # noqa: E402
 
 # The B4 recipe. The peak learning rate (2e-4), batch size 1 and LoRA alpha (2 x rank) are trainer defaults.
@@ -68,6 +72,7 @@ DIAGNOSTICS = {
     "gold_tables": dict(split="cal_a300", schema_mode="gold_tables"),
 }
 CHECK20 = dict(max_steps=20, save_steps=10, dropped_rows=942)  # One save before the end, so a resume starts there.
+CHECK20_TOLERANCE = 0.001  # Largest absolute loss difference of a repeated step; fixed before the first run.
 RUNS = {**FACTORS, **DIAGNOSTICS, "check20": CHECK20}
 
 
@@ -140,6 +145,47 @@ def claim_run(run_dir: Path, record: Dict[str, object], *more: Path) -> Iterator
         yield
 
 
+def drive_unreadable(path: Path, exc: OSError) -> SystemExit:
+    return SystemExit(f"STOPPED: Drive could not be read at {path} ({exc!r}). It was left as it is; "
+                      "run the same command again.")
+
+
+def set_aside(path: Path, label: str = "damaged") -> None:
+    """Renames, never deletes. The leading dot hides the result from every checkpoint search."""
+    target = path.with_name(f".{label}-{path.name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+    check_owner()
+    path.rename(target)
+    print(f"SET ASIDE {path} as {target.name}", flush=True)
+
+
+def valid_checkpoint(path: Path) -> bool:
+    """False when missing or damaged. Stops when Drive cannot be read: that says nothing about the checkpoint."""
+    def fail(exc: OSError) -> None:
+        raise exc
+    try:
+        if not path.is_dir():
+            return False
+        try:
+            return verify(path) is not None  # The trainer always writes a manifest; without one the save was cut.
+        except ValueError:
+            for _ in os.walk(path, onerror=fail):  # A folder that cannot be listed looks like missing files.
+                pass
+            return False
+    except OSError as exc:
+        raise drive_unreadable(path, exc) from exc
+
+
+def repair_training(out: Path) -> None:
+    """Makes the run's own training folder resumable after a cut."""
+    for path in sorted(out.glob("checkpoint-*")):
+        if re.fullmatch(r"checkpoint-\d+", path.name) and not valid_checkpoint(path):
+            set_aside(path)
+    log = out / "metrics.jsonl"
+    if log.exists() and not log.read_bytes().endswith(b"\n"):
+        with log.open("ab") as f:
+            f.write(b"\n")  # Else the first row of the next launch joins the torn line and is lost.
+
+
 def read_metrics(out: Path) -> List[Dict[str, object]]:
     rows = []
     path = out / "metrics.jsonl"
@@ -152,23 +198,24 @@ def read_metrics(out: Path) -> List[Dict[str, object]]:
 
 
 def finished_checkpoint(out: Path, max_steps: object) -> Optional[Path]:
-    """Final checkpoint of a completed training, else None. "epoch" takes the step count the trainer recorded."""
+    """Final checkpoint of a completed training, else None, also when that checkpoint is damaged.
+
+    "epoch" takes the step count the trainer recorded."""
     rows = read_metrics(out)
     if max_steps == "epoch":
         max_steps = next((r["config"]["max_steps"] for r in reversed(rows) if r.get("event") == "config"), None)
     if not any(r.get("event") == "finished" and r["optimizer_steps"] == max_steps for r in rows):
         return None
     checkpoint = out / f"checkpoint-{max_steps}"
-    if not (checkpoint / "COMPLETE").is_file():
-        raise SystemExit(f"{out} is finished but {checkpoint.name} is not complete on Drive; stop and report.")
-    return checkpoint
+    return checkpoint if valid_checkpoint(checkpoint) else None
 
 
 def control_checkpoint(name: str, config: Dict[str, object], root: Path, provenance: Dict[str, object]) -> Path:
     """Final checkpoint of the control that `name` builds on: finished, same code, same configuration."""
     checkpoint = finished_checkpoint(training_dir(root, "control"), CONTROL["max_steps"])
     if checkpoint is None:
-        raise SystemExit(f"{name} needs the control, which is not finished in {root}. Run it after the control.")
+        raise SystemExit(f"{name} needs the control, which is not finished in {root}, or its final checkpoint is damaged. "
+                         "Run --screen control first; it continues or repairs its own folder.")
     path = root / "runs" / train_run_id("control") / "screen.json"
     if not path.exists():
         raise SystemExit(f"Refusing {name}: {path} is missing, so the control cannot be traced to its code.")
@@ -186,18 +233,51 @@ def start_checkpoint(name: str, config: Dict[str, object], root: Path, control: 
     if has_checkpoint(out):
         return None
     if any(r.get("optimizer_updated") and r["step"] % config["save_steps"] == 0 for r in read_metrics(out)):
-        raise SystemExit(f"{out} trained past a save but holds no checkpoint; refusing a silent restart. Report it.")
+        print(f"RESTART: {out} was trained past a save but holds no valid checkpoint. "
+              f"Training starts again from {control or 'step 0'}.", flush=True)
     return str(control) if control else None
+
+
+def results_dir(name: str, config: Dict[str, object], root: Path) -> Path:
+    folder = str(config["schema_mode"]) + ("_fp16" if config["base_weights"] == "fp16" else "")
+    return evaluation_dir(root, name) / str(config["split"]) / folder
+
+
+def readable_json(path: Path) -> Optional[Dict[str, object]]:
+    """None when the file is missing or torn."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+    except OSError as exc:
+        raise drive_unreadable(path, exc) from exc
+
+
+def evaluation_finished(results: Path) -> bool:
+    """All three result files are whole; a cut can leave any of them missing or torn."""
+    metrics, cost = readable_json(results / "metrics.json"), readable_json(results / "cost.json")
+    if metrics is None or cost is None:
+        return False
+    try:
+        lines = (results / "predictions.jsonl").read_text(encoding="utf-8").split("\n")
+        return len([json.loads(line) for line in lines if line]) == metrics.get("n")
+    except (FileNotFoundError, ValueError):
+        return False
+    except OSError as exc:
+        raise drive_unreadable(results, exc) from exc
 
 
 def evaluate_checkpoint(name: str, config: Dict[str, object], root: Path, checkpoint: Path,
                         evaluate: Callable[[List[str]], None]) -> Path:
     """Runs the evaluation unless it is finished. Returns the folder with the evaluation files."""
-    folder = str(config["schema_mode"]) + ("_fp16" if config["base_weights"] == "fp16" else "")
-    results = evaluation_dir(root, name) / str(config["split"]) / folder
-    if not (results / "cost.json").exists():  # Written last.
-        if (results / "predictions.jsonl").exists():
-            raise SystemExit(f"{results} was cut while the result files were written; stop and report.")
+    results = results_dir(name, config, root)
+    if not evaluation_finished(results):
+        # The evaluation writes these again from generations.partial.jsonl; stored answers are not generated again.
+        for file in ("predictions.jsonl", "metrics.json", "cost.json"):
+            if (results / file).exists():
+                set_aside(results / file)
+        if (results / "meta.json").exists() and readable_json(results / "meta.json") is None:
+            set_aside(results / "meta.json")
         print(f"SCREEN {name}: evaluating {checkpoint}", flush=True)
         check_owner()
         evaluate(evaluation_args(name, config, root, checkpoint))
@@ -212,6 +292,9 @@ def run_screen(name: str, config: Dict[str, object], root: Path, provenance: Dic
     with claim_run(run_dir, launch_record(name, config, provenance), evaluation_dir(root, name)):
         checkpoint = finished_checkpoint(out, config["max_steps"])
         if checkpoint is None:
+            repair_training(out)
+            if results_dir(name, config, root).exists():  # Its answers come from a final checkpoint that is gone.
+                set_aside(results_dir(name, config, root), "replaced")
             env, source = training_env(config, root), start_checkpoint(name, config, root, control)
             if source:
                 env["RESUME_FROM_CHECKPOINT"] = source
@@ -239,39 +322,80 @@ def run_diagnostic(name: str, config: Dict[str, object], root: Path, provenance:
     return results
 
 
-def check_resume_log(out: Path, config: Dict[str, object]) -> str:
-    """Reads from the training log that the last training launch started from the save, on the expected rows."""
+def read_launches(out: Path) -> List[Dict[str, object]]:
+    """Rows and the loss per step of every training launch in the log."""
     launches: List[Dict[str, object]] = []
     for row in read_metrics(out):
         if row.get("event") == "config":
-            launches.append(dict(row["config"], steps=[]))
+            launches.append(dict(rows=(row["config"]["examples"], row["config"]["dropped_overlength"]), losses={}))
         elif row.get("optimizer_updated") and launches:
-            launches[-1]["steps"].append(row["step"])
-    save, rows = config["save_steps"], (config["expected_rows"], config["dropped_rows"])
-    first = next((launch["steps"][0] for launch in reversed(launches) if launch["steps"]), None)
+            launches[-1]["losses"][row["step"]] = row["loss"]
+    return launches
+
+
+def repeated_steps(config: Dict[str, object]) -> List[int]:
+    """Two steps past the save. The first depends on weights and random state, the second also on the optimizer state.
+
+    shortcut: a lost optimizer state can change the second loss by less than the tolerance (0.00008 on the CPU model);
+    compare the optimizer tensors themselves if that must be excluded."""
+    return [config["save_steps"] + 1, config["save_steps"] + 2]
+
+
+def killed_launch(launches: List[Dict[str, object]], config: Dict[str, object]) -> Optional[Dict[str, object]]:
+    """The launch that wrote the save, if it also logged both later steps; only it shows them without a resume."""
+    writer = next((launch for launch in reversed(launches) if config["save_steps"] in launch["losses"]), None)
+    return writer if writer and all(step in writer["losses"] for step in repeated_steps(config)) else None
+
+
+def check_resume_log(out: Path, config: Dict[str, object]) -> Optional[str]:
+    """Proof from the training log that the last launch continued the save; None when the log lacks a needed step."""
+    launches, save, rows = read_launches(out), config["save_steps"], (config["expected_rows"], config["dropped_rows"])
+    last = next((launch for launch in reversed(launches) if launch["losses"]), None)
+    if last is None:
+        return None
+    first = min(last["losses"])
     if first != save + 1:
         raise SystemExit(f"CHECK20_FAILED: the last launch started at step {first}, not at {save + 1} after "
                          f"checkpoint-{save}. Do not start the control; report {out}.")
-    seen = {(launch["examples"], launch["dropped_overlength"]) for launch in launches}
+    seen = {launch["rows"] for launch in launches}
     if seen != {rows}:
         raise SystemExit(f"CHECK20_FAILED: rows kept / dropped {sorted(seen)}, expected {rows}. "
                          f"Do not start the control; report {out}.")
+    killed = killed_launch(launches, config)
+    if killed is None or any(step not in last["losses"] for step in repeated_steps(config)):
+        return None
+    pairs = [(step, killed["losses"][step], last["losses"][step]) for step in repeated_steps(config)]
+    text = ", ".join(f"step {step} {before:.6f} / {after:.6f}" for step, before, after in pairs)
+    if not all(abs(before - after) <= CHECK20_TOLERANCE for _, before, after in pairs):
+        raise SystemExit(f"CHECK20_FAILED: loss before the kill / after the resume: {text}; allowed difference "
+                         f"{CHECK20_TOLERANCE}. Do not start the control; report {out}.")
     return (f"stopped after checkpoint-{save}, resumed at step {first} in a new process, finished step "
-            f"{config['max_steps']}; rows {rows[0]} kept / {rows[1]} dropped")
+            f"{config['max_steps']}; rows {rows[0]} kept / {rows[1]} dropped; loss before / after the resume: {text}")
 
 
 def run_check20(config: Dict[str, object], root: Path, provenance: Dict[str, object], train: Callable[..., None]) -> None:
-    """Trains past the first save, kills the training, resumes it in a new process and checks the training log."""
+    """Trains two steps past the first save, kills the training, resumes it in a new process and checks the log."""
     run_id, out, save = train_run_id("check20"), training_dir(root, "check20"), config["save_steps"]
-    saved = out / f"checkpoint-{save}" / "COMPLETE"
+    saved, target = out / f"checkpoint-{save}", repeated_steps(config)[-1]
 
     def past_save() -> bool:
-        return saved.is_file() and any(r.get("optimizer_updated") and r["step"] > save for r in read_metrics(out))
+        launches = read_launches(out)
+        return (saved / "COMPLETE").is_file() and bool(launches) and target in launches[-1]["losses"]
 
     with claim_run(root / "runs" / run_id, launch_record("check20", config, provenance)):
-        if finished_checkpoint(out, config["max_steps"]) is None:
-            if not saved.is_file():  # Else an earlier launch was stopped after the save, by this command or by Colab.
-                print(f"CHECK20: training from step 0, will be killed after checkpoint-{save}", flush=True)
+        finished = finished_checkpoint(out, config["max_steps"]) is not None
+        if not finished:
+            repair_training(out)
+        proof = check_resume_log(out, config) if finished else None
+        if proof is None:
+            # A launch cut before `target` cannot be continued into a proof: both sides would then come from a resume.
+            if finished or not saved.is_dir() or killed_launch(read_launches(out), config) is None:
+                if out.exists() and read_launches(out):
+                    print(f"CHECK20: no launch holds a valid checkpoint-{save} and the losses up to step {target}; "
+                          "starting again from step 0", flush=True)
+                for path in sorted(out.glob("checkpoint-*")):
+                    set_aside(path, "replaced")
+                print(f"CHECK20: training from step 0, will be killed after step {target}", flush=True)
                 check_owner()
                 train(run_id, training_env(config, root), past_save)
             print("CHECK20: resuming the newest checkpoint in a new process", flush=True)
@@ -279,7 +403,10 @@ def run_check20(config: Dict[str, object], root: Path, provenance: Dict[str, obj
             train(run_id, training_env(config, root))
             if finished_checkpoint(out, config["max_steps"]) is None:
                 raise SystemExit(f"CHECK20_FAILED: training ended before step {config['max_steps']}; report {out}.")
-        proof = check_resume_log(out, config)
+            proof = check_resume_log(out, config)
+        if proof is None:
+            raise SystemExit(f"CHECK20_INCOMPLETE: the log lacks the loss of a step in {repeated_steps(config)}. "
+                             "Run the same command again; it repeats the check from step 0.")
     print(f"CHECK20_OK {run_id}: {proof}", flush=True)
 
 
@@ -385,13 +512,13 @@ def tiny_train(root: Path, run_id: str, env: Dict[str, str], wrap: Callable[[Cal
 
 
 def tiny_train_process(root: str, run_id: str, env: str, hang: str) -> None:
-    """One training process of the check20 CPU check; `hang` makes it wait, after a step past the save, to be killed."""
+    """One training process of the check20 CPU check; `hang` makes it wait, two steps past the save, to be killed."""
     settings, calls = json.loads(env), []
 
     def wrap(forward: Callable) -> Callable:
         def wrapped(*args, **kwargs):
             calls.append(1)
-            if hang and len(calls) > (int(settings["SAVE_STEPS"]) + 1) * int(settings["GRAD_ACCUM"]):
+            if hang and len(calls) > (int(settings["SAVE_STEPS"]) + 2) * int(settings["GRAD_ACCUM"]):
                 time.sleep(600)
             return forward(*args, **kwargs)
         return wrapped

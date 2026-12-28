@@ -6,7 +6,7 @@ RUN_OWNER and call `check_owner` before they write; without that variable the ch
 Limit: Drive has no lock and a mount shows the writes of another machine late. Two machines started within the same
 few minutes can both pass `owned`; the one whose owner.json is overwritten stops when its mount shows the change.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 import json
 import os
@@ -31,39 +31,73 @@ def session_id():
     return SESSION_FILE.read_text()
 
 
-def _read(folder):
+def _load(folder):
     owner = json.loads((Path(folder) / 'owner.json').read_text(encoding='utf-8'))
-    return owner['session'], owner['launch'], float(owner['heartbeat'])
+    return dict(session=owner['session'], launch=owner['launch'], heartbeat=float(owner['heartbeat']),
+                released=owner.get('released', False))
 
 
-def _write(folders, launch):
-    for folder in folders:
-        (Path(folder) / 'owner.json').write_text(
-            json.dumps(dict(session=session_id(), launch=launch, heartbeat=time.time())), encoding='utf-8')
+UNREADABLE = (OSError, ValueError, KeyError, TypeError)
 
 
-def check_owner(attempts=5):
+def _write(folder, launch, **extra):
+    """Replaces owner.json in one step, so a failed write leaves the old one readable."""
+    folder = Path(folder)
+    temporary = folder / f'.owner-{launch[:8]}.tmp'
+    temporary.write_text(json.dumps(dict(session=session_id(), launch=launch, heartbeat=time.time(), **extra)),
+                         encoding='utf-8')
+    os.replace(temporary, folder / 'owner.json')
+
+
+def _newer(folder):
+    return OwnershipLost(f'STOPPED: a newer launch now runs {folder}. This one writes nothing more; close it.')
+
+
+def _silent(folder):
+    return OwnershipLost(f'STOPPED: no heartbeat in {folder} for {STALE_S // 60} minutes, so another session may '
+                         'have taken it over. Make sure no other machine runs it, then run the same command again.')
+
+
+def _refresh(folder, launch, last, **extra):
+    """One heartbeat. A missing or unreadable owner.json is written again; that of another launch never is.
+
+    `last` is the time of the last good heartbeat: after STALE_S a takeover may exist that this mount does not show."""
+    try:
+        current = _load(folder)['launch']
+    except UNREADABLE:
+        current = launch
+    if current != launch:
+        raise _newer(folder)
+    if time.time() - last >= STALE_S:
+        raise _silent(folder)
+    _write(folder, launch, **extra)
+
+
+def check_owner(wait_s=3 * BEAT_S):
     """Raises OwnershipLost unless this launch still owns its folders and its heartbeat is fresh.
 
-    A stale own heartbeat counts as lost: another session may already have taken over, unseen by this mount."""
+    A stale own heartbeat counts as lost: another session may already have taken over, unseen by this mount.
+    An unreadable owner.json gets `wait_s` seconds, because the next heartbeat writes it again."""
     if not os.environ.get(ENV):
         return
     mine = json.loads(os.environ[ENV])
     for folder in mine['folders']:
-        for attempt in range(attempts):
+        deadline = time.monotonic() + wait_s
+        while True:
             try:
-                _, launch, beat = _read(folder)
+                owner = _load(folder)
                 break
-            except (OSError, ValueError, KeyError, TypeError) as exc:  # Read during a heartbeat, or a Drive error.
-                if attempt == attempts - 1:
+            except UNREADABLE as exc:
+                if time.monotonic() >= deadline:
                     raise OwnershipLost(f'STOPPED: cannot read owner.json in {folder} ({exc!r}). '
                                         'Check Drive, then run the same command again.') from exc
                 time.sleep(1)
-        if launch != mine['launch']:
-            raise OwnershipLost(f'STOPPED: a newer launch now runs {folder}. This one writes nothing more; close it.')
-        if time.time() - beat >= STALE_S:
-            raise OwnershipLost(f'STOPPED: no heartbeat in {folder} for {STALE_S // 60} minutes, so another session may '
-                                'have taken it over. Make sure no other machine runs it, then run the same command again.')
+        if owner['launch'] != mine['launch']:
+            raise _newer(folder)
+        if owner['released']:
+            raise OwnershipLost(f'STOPPED: the command that started this process has ended and released {folder}.')
+        if time.time() - owner['heartbeat'] >= STALE_S:
+            raise _silent(folder)
 
 
 def _refuse_other_session(folder):
@@ -71,7 +105,10 @@ def _refuse_other_session(folder):
     if not path.exists():
         return
     try:
-        session, _, beat = _read(folder)
+        owner = _load(folder)
+        session, beat = owner['session'], owner['heartbeat']
+        if owner['released']:
+            return
     except (ValueError, KeyError, TypeError):  # Torn write: the file time still tells when it was alive.
         session, beat = None, path.stat().st_mtime
     age = max(0.0, time.time() - beat)
@@ -91,19 +128,24 @@ def owned(folders):
     folders = [str(folder) for folder in folders]
     for folder in folders:
         _refuse_other_session(folder)
-    launch, stop = uuid.uuid4().hex, threading.Event()
+    launch, stop, last = uuid.uuid4().hex, threading.Event(), {}
     for folder in folders:
         Path(folder).mkdir(parents=True, exist_ok=True)
-    _write(folders, launch)
+        _write(folder, launch)
+        last[folder] = time.time()
     os.environ[ENV] = json.dumps(dict(launch=launch, folders=folders))
 
     def beat():
         while not stop.wait(BEAT_S):
-            try:
-                check_owner()  # Never overwrites the owner.json of a newer launch.
-                _write(folders, launch)
-            except (OwnershipLost, OSError) as exc:
-                print(f'heartbeat: {exc}', flush=True)
+            for folder in folders:
+                try:
+                    _refresh(folder, launch, last[folder])
+                    last[folder] = time.time()
+                except OwnershipLost as exc:
+                    print(f'heartbeat: {exc}', flush=True)
+                    return
+                except OSError as exc:
+                    print(f'heartbeat: {folder} not written, next try in {BEAT_S} s ({exc!r})', flush=True)
     thread = threading.Thread(target=beat, daemon=True)
     thread.start()
     try:
@@ -111,4 +153,7 @@ def owned(folders):
     finally:
         stop.set()
         thread.join()
+        for folder in folders:  # Another machine need not wait. A killed session skips this and goes stale.
+            with suppress(OwnershipLost, OSError):
+                _refresh(folder, launch, last[folder], released=True)
         os.environ.pop(ENV, None)

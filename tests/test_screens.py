@@ -21,6 +21,7 @@ from scripts.colab import run_screen as rs
 from scripts.colab.run_stage import build_env, parse_overrides
 from src.training import run_owner
 from src.training import train_sft_generator as trainer
+from src.training.checkpoint_sync import CheckpointSync
 from src.training.runtime import build_prompt, check_prompt_format, load_causal_model
 from src.training.train_sft_generator import (CompletionOnlyDataCollator, cosine_warmup_factor,
                                               optional_training_kwargs, run_sft_training, schedule_contract,
@@ -52,6 +53,23 @@ def notebook02_kwargs(env):
         settings = [line for line in setup.splitlines() if line.startswith(("MAX_", "SEED"))]
         exec("\n".join(settings) + "\n" + train, namespace)
     return captured
+
+
+def save_valid_checkpoint(out, step):
+    """A checkpoint folder that passes the integrity check, without a model in it."""
+    path = Path(out) / f"checkpoint-{step}"
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "training_state.pt").write_text(f"state {step}")
+    (path / "COMPLETE").write_text("complete\n")
+    CheckpointSync(out, "sft_jepa_3b").prepare_manifest(path, step, {})
+    return path
+
+
+def write_results(results, n=2):
+    results.mkdir(parents=True, exist_ok=True)
+    (results / "predictions.jsonl").write_text("{}\n" * n)
+    (results / "metrics.json").write_text(json.dumps(dict(n=n)))
+    (results / "cost.json").write_text("{}")
 
 
 def tree(path):
@@ -214,8 +232,7 @@ class TestRunScreen(unittest.TestCase):
 
     def finish(self, name, steps):
         out = rs.training_dir(self.root, name)
-        (out / f"checkpoint-{steps}").mkdir(parents=True, exist_ok=True)
-        (out / f"checkpoint-{steps}" / "COMPLETE").write_text("complete\n")
+        save_valid_checkpoint(out, steps)
         with (out / "metrics.jsonl").open("a") as f:
             f.write(json.dumps(dict(event="config", config=dict(max_steps=steps))) + "\n{torn\n")
             f.write(json.dumps(dict(event="finished", optimizer_steps=steps)) + "\n")
@@ -225,10 +242,7 @@ class TestRunScreen(unittest.TestCase):
             return rs.run_screen(name, rs.screen_config(name), self.root, dict(self.PROVENANCE, **provenance), train, evaluate)
 
     def evaluate(self, args):
-        results = Path(args[1], "cal_a662", "sprime")
-        results.mkdir(parents=True)
-        for name in ("predictions.jsonl", "cost.json"):
-            (results / name).write_text("{}")
+        write_results(Path(args[1], "cal_a662", "sprime"))
 
     def test_finished_parts_are_not_run_again(self):
         self.run_screen(train=lambda run_id, env: self.finish("control", 838), evaluate=self.evaluate)
@@ -260,7 +274,7 @@ class TestRunScreen(unittest.TestCase):
 
         def cut(run_id, env):
             seen.append(env.get("RESUME_FROM_CHECKPOINT"))
-            (rs.training_dir(self.root, "epoch2") / "checkpoint-900").mkdir(parents=True)
+            save_valid_checkpoint(rs.training_dir(self.root, "epoch2"), 900)
             raise RuntimeError("cut")
         with self.assertRaises(RuntimeError):
             self.run_screen("epoch2", train=cut)
@@ -303,9 +317,7 @@ class TestRunScreen(unittest.TestCase):
         def evaluate(args):
             options = dict(zip(args[::2], args[1::2]))
             folder = options["--schema-mode"] + ("_fp16" if options["--base-weights"] == "fp16" else "")
-            results = Path(options["--run-dir"], options["--split"], folder)
-            results.mkdir(parents=True)
-            (results / "cost.json").write_text("{}")
+            write_results(Path(options["--run-dir"], options["--split"], folder))
             seen[Path(options["--run-dir"]).name] = options
         outputs = {name: self.diagnostic(name, evaluate) for name in rs.DIAGNOSTICS}
         self.diagnostic("fp16")  # Finished: not evaluated again.
@@ -317,29 +329,35 @@ class TestRunScreen(unittest.TestCase):
         self.assertIn("ORACLE", outputs["gold_tables"])
         self.assertNotIn("ORACLE", outputs["fp16"])
 
-    def check20(self, *launches):
-        """Runs the check with a training that logs these steps per launch; returns the last line and the stops asked for."""
+    def check20(self, *launches, rows=(6697, 942), shift=0.0):
+        """Runs the check with a training that logs these steps per launch; returns the last line and the stops asked for.
+
+        `shift` changes the loss of step 12 in a launch that resumes. A list ends in a cut when 20 is not in it."""
         config, out, stops, todo = rs.screen_config("check20"), rs.training_dir(self.root, "check20"), [], list(launches)
 
         def train(run_id, env, stop=None):
-            steps, rows = todo.pop(0)
+            steps = todo.pop(0)
             self.assertEqual((run_id, env["MAX_STEPS"], env["SAVE_STEPS"]), ("m3-m32-check20-seed42", "20", "10"))
+            self.assertFalse(stop and stop())
             out.mkdir(parents=True, exist_ok=True)
             with (out / "metrics.jsonl").open("a") as f:
                 f.write(json.dumps(dict(event="config", config=dict(examples=rows[0], dropped_overlength=rows[1]))) + "\n")
                 for step in steps:
-                    f.write(json.dumps(dict(step=step, optimizer_updated=True)) + "\n")
+                    loss = step / 100 + (shift if step == 12 and 10 not in steps else 0)
+                    f.write(json.dumps(dict(step=step, optimizer_updated=True, loss=loss)) + "\n")
                     if step % 10 == 0:
-                        (out / f"checkpoint-{step}").mkdir(exist_ok=True)
-                        (out / f"checkpoint-{step}" / "COMPLETE").write_text("complete")
+                        self.assertFalse((out / f"checkpoint-{step}").exists())  # The trainer refuses this too.
+                        save_valid_checkpoint(out, step)
                 if 20 in steps:
                     f.write(json.dumps(dict(event="finished", optimizer_steps=20)) + "\n")
             stops.append(stop and stop())
-            if stop is None and 20 not in steps:
+            if not stops[-1] and 20 not in steps:
                 raise RuntimeError("cut")
-        with contextlib.redirect_stdout(io.StringIO()) as output:
+        self.output = io.StringIO()
+        with contextlib.redirect_stdout(self.output):
             rs.run_check20(config, self.root, self.PROVENANCE, train)
-        return output.getvalue().splitlines()[-1], stops
+        self.assertEqual(todo, [])
+        return self.output.getvalue().splitlines()[-1], stops
 
     def test_check20_differs_from_the_control_only_in_its_length(self):
         control, check = rs.screen_config("control"), rs.screen_config("check20")
@@ -347,29 +365,77 @@ class TestRunScreen(unittest.TestCase):
                          dict(max_steps=20, save_steps=10, dropped_rows=942))
 
     def test_check20_stops_resumes_and_reports(self):
-        rows = (6697, 942)
-        line, stops = self.check20((range(1, 12), rows), (range(11, 21), rows))
+        line, stops = self.check20(range(1, 13), range(11, 21))
         self.assertEqual(stops, [True, None])
         self.assertEqual(line, "CHECK20_OK m3-m32-check20-seed42: stopped after checkpoint-10, resumed at step 11 in a new "
-                               "process, finished step 20; rows 6697 kept / 942 dropped")
+                               "process, finished step 20; rows 6697 kept / 942 dropped; loss before / after the resume: "
+                               "step 11 0.110000 / 0.110000, step 12 0.120000 / 0.120000")
         self.assertEqual(self.check20()[0], line)  # Finished: only the log is read again.
         self.assertEqual([p.name for p in (self.root / "runs").iterdir()], ["m3-m32-check20-seed42"])
 
-    def test_check20_continues_after_a_cut_session(self):
-        rows = (6697, 942)
+    def test_check20_is_killed_only_after_the_second_repeated_step(self):
         with self.assertRaisesRegex(RuntimeError, "cut"):
-            self.check20((range(1, 12), rows), (range(11, 15), rows))
-        line, stops = self.check20((range(11, 21), rows))  # No second planned stop.
+            self.check20(range(1, 12))
+
+    def test_check20_continues_after_a_cut_session(self):
+        with self.assertRaisesRegex(RuntimeError, "cut"):
+            self.check20(range(1, 13), range(11, 15))
+        line, stops = self.check20(range(11, 21))  # No second planned stop.
         self.assertEqual(stops, [None])
         self.assertIn("CHECK20_OK", line)
 
-    def test_check20_fails_without_a_resume_or_on_other_rows(self):
-        rows = (6697, 942)
-        for launches, message in ((((range(1, 12), rows), (range(1, 21), rows)), "started at step 1, not at 11"),
-                                  (((range(1, 12), (6697, 941)), (range(11, 21), (6697, 941))), "expected .6697, 942.")):
-            with self.assertRaisesRegex(SystemExit, "CHECK20_FAILED.*" + message):
-                self.check20(*launches)
+    def test_check20_loss_tolerance(self):
+        self.assertEqual(rs.CHECK20_TOLERANCE, 0.001)
+        self.assertIn("step 12 0.120000 / 0.120900", self.check20(range(1, 13), range(11, 21), shift=0.0009)[0])
+        for shift in (0.0011, -0.0011, float("nan")):
             shutil.rmtree(self.root / "runs")
+            with self.assertRaisesRegex(SystemExit, "CHECK20_FAILED: loss before the kill .*step 11 .*step 12 .*0.001"):
+                self.check20(range(1, 13), range(11, 21), shift=shift)
+        with self.assertRaisesRegex(SystemExit, "CHECK20_FAILED"):
+            self.check20()  # The same command does not try again until it passes.
+
+    def test_check20_without_an_uninterrupted_step_12_starts_again(self):
+        with self.assertRaisesRegex(RuntimeError, "cut"):
+            self.check20(range(1, 12))  # Colab cut it after step 11.
+        line, stops = self.check20(range(1, 13), range(11, 21))
+        self.assertEqual(stops, [True, None])
+        self.assertIn("losses up to step 12; starting again from step 0", self.output.getvalue())
+        self.assertIn("CHECK20_OK", line)
+
+    def test_check20_that_finished_without_the_losses_is_repeated(self):
+        self.check20(range(1, 13), range(11, 21))
+        log = rs.training_dir(self.root, "check20") / "metrics.jsonl"
+        lines = log.read_text().splitlines(True)
+        log.write_text("".join(line for i, line in enumerate(lines) if i != 12))  # Step 12 of the killed launch.
+        self.assertIn('"step": 12', lines[12])
+        self.assertIn("CHECK20_OK", self.check20(range(1, 13), range(11, 21))[0])
+
+    def test_check20_recovers_from_a_damaged_save(self):
+        for file in ("COMPLETE", "training_state.pt"):
+            with self.assertRaisesRegex(RuntimeError, "cut"):
+                self.check20(range(1, 13), range(11, 15))
+            (rs.training_dir(self.root, "check20") / "checkpoint-10" / file).unlink()
+            self.assertIn("CHECK20_OK", self.check20(range(1, 13), range(11, 21))[0])
+            shutil.rmtree(self.root / "runs")
+
+    def test_check20_fails_without_a_resume_or_on_other_rows(self):
+        with self.assertRaisesRegex(SystemExit, "CHECK20_FAILED.*expected .6697, 942."):
+            self.check20(range(1, 13), range(11, 21), rows=(6697, 941))
+        out = rs.training_dir(self.root, "check20")
+        shutil.rmtree(self.root / "runs")
+        with self.assertRaisesRegex(SystemExit, "CHECK20_FAILED.*started at step 1, not at 11"), \
+                patch.object(rs, "repair_training", lambda out: None):
+            def lost(run_id, env, stop=None):  # A trainer that ignores the save.
+                out.mkdir(parents=True, exist_ok=True)
+                with (out / "metrics.jsonl").open("a") as f:
+                    f.write(json.dumps(dict(event="config", config=dict(examples=6697, dropped_overlength=942))) + "\n")
+                    for step in range(1, 13 if stop else 21):
+                        f.write(json.dumps(dict(step=step, optimizer_updated=True, loss=0)) + "\n")
+                    if not stop:
+                        f.write(json.dumps(dict(event="finished", optimizer_steps=20)) + "\n")
+                save_valid_checkpoint(out, 10 if stop else 20)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rs.run_check20(rs.screen_config("check20"), self.root, self.PROVENANCE, lost)
 
     def test_planned_stop_kills_children_and_reports_an_early_end(self):
         code = ("import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], "
@@ -402,7 +468,7 @@ class TestRunScreen(unittest.TestCase):
         self.run_screen()  # The same session may rerun at once.
         for folder in ("m3-m32-control-seed42", "m5-eval-m32-control-seed42"):
             mine = self.owner(folder)
-            self.owner(folder, heartbeat=time.time() - 1000)
+            self.owner(folder, heartbeat=time.time() - 1000)  # Not released: still running, or killed.
             before = tree(self.root)
             with self.assertRaisesRegex(SystemExit, "REFUSED: another session .* wait 4 minutes and run the same command"):
                 self.run_screen()
@@ -423,24 +489,130 @@ class TestRunScreen(unittest.TestCase):
             self.run_screen(train=train, evaluate=lambda args: self.fail("evaluation started"))
         self.assertEqual(self.owner("m3-m32-control-seed42")["launch"], "newer")
 
-    def test_lost_checkpoint_never_restarts_silently(self):
-        out = rs.training_dir(self.root, "control")
-        out.mkdir(parents=True)
-        (out / "metrics.jsonl").write_text(json.dumps(dict(step=99, optimizer_updated=True)) + "\n")
-        self.assertIsNone(rs.start_checkpoint("control", rs.screen_config("control"), self.root))
-        (out / "metrics.jsonl").write_text(json.dumps(dict(step=100, optimizer_updated=True)) + "\n")
-        with self.assertRaisesRegex(SystemExit, "silent restart"):
-            self.run_screen()
+    def test_another_machine_need_not_wait_after_the_end_or_an_error(self):
+        def fail(run_id, env):
+            raise RuntimeError("out of memory")
+        with self.assertRaisesRegex(RuntimeError, "out of memory"):
+            self.run_screen(train=fail)
+        with patch.object(run_owner, "SESSION_FILE", self.root / "second_vm"):
+            self.run_screen(train=lambda run_id, env: self.finish("control", 838), evaluate=self.evaluate)
+        self.run_screen()
 
-    def test_short_training_and_torn_results_stop(self):
-        with self.assertRaisesRegex(SystemExit, "ended before"):
-            self.run_screen(train=lambda *a: self.finish("control", 20))
+    def aside(self, out):
+        return sorted(p.name.rsplit("-", 1)[0] for p in Path(out).iterdir() if p.name.startswith((".damaged-", ".replaced-")))
+
+    def recover(self, name="control", steps=838):
+        """Runs the screen again; returns what the runner told the trainer and the checkpoints the trainer found."""
+        out, seen = rs.training_dir(self.root, name), []
+
+        def train(run_id, env):
+            seen.append((env.get("RESUME_FROM_CHECKPOINT"), sorted(p.name for p in out.glob("checkpoint-*")),
+                         rs.has_checkpoint(self.root / "runs" / run_id)))
+            self.finish(name, steps)
+        self.output = io.StringIO()
+        with contextlib.redirect_stdout(self.output):
+            rs.run_screen(name, rs.screen_config(name), self.root, self.PROVENANCE, train, self.evaluate)
+        return seen
+
+    def test_a_damaged_newest_checkpoint_is_set_aside(self):
+        out = rs.training_dir(self.root, "control")
+        for damage in (lambda p: (p / "COMPLETE").unlink(), lambda p: (p / "training_state.pt").unlink(),
+                       lambda p: (p / "training_state.pt").write_text("tor"), lambda p: (p / "checkpoint_manifest.json").unlink(),
+                       lambda p: (p / "checkpoint_manifest.json").write_text('{"ver')):
+            save_valid_checkpoint(out, 100)
+            damage(save_valid_checkpoint(out, 200))
+            self.assertEqual(self.recover(), [(None, ["checkpoint-100"], True)])
+            self.assertEqual(self.aside(out), [".damaged-checkpoint-200"])
+            self.assertIn("SET ASIDE", self.output.getvalue())
+            shutil.rmtree(self.root / "runs")
+
+    def test_no_valid_checkpoint_starts_again_with_a_notice(self):
+        out = rs.training_dir(self.root, "control")
+        row = json.dumps(dict(step=100, optimizer_updated=True, loss=1)) + "\n"
+        for partial in (True, False):  # The only checkpoint is partial; the first save never appeared.
+            out.mkdir(parents=True)
+            (out / "metrics.jsonl").write_text(row)
+            if partial:
+                (save_valid_checkpoint(out, 100) / "COMPLETE").unlink()
+            self.assertEqual(self.recover(), [(None, [], False)])
+            self.assertRegex(self.output.getvalue(), "RESTART: .*starts again from step 0")
+            shutil.rmtree(self.root / "runs")
+
+    def test_second_epoch_starts_again_from_the_control(self):
+        self.finish("control", 838)
+        self.trace()
+        control, out = self.root / "runs" / "m3-m32-control-seed42", rs.training_dir(self.root, "epoch2")
+        before = tree(control)
+        (save_valid_checkpoint(out, 900) / "training_state.pt").unlink()
+        source = str(rs.training_dir(self.root, "control") / "checkpoint-838")
+        self.assertEqual(self.recover("epoch2", 1676), [(source, [], False)])
+        self.assertEqual((tree(control), self.aside(out)), (before, [".damaged-checkpoint-900"]))
+
+    def test_a_damaged_control_is_refused_and_not_touched(self):
+        self.finish("control", 838)
+        self.trace()
+        (rs.training_dir(self.root, "control") / "checkpoint-838" / "training_state.pt").write_text("tor")
+        before = tree(self.root)
+        for start in (lambda: self.run_screen("epoch2"), lambda: self.diagnostic("fp16")):
+            with self.assertRaisesRegex(SystemExit, "final checkpoint is damaged. Run --screen control first"):
+                start()
+        self.assertEqual(tree(self.root), before)
+
+    def test_a_finished_run_with_a_damaged_final_checkpoint_recovers(self):
+        out = rs.training_dir(self.root, "control")
+        self.finish("control", 838)
+        self.run_screen(evaluate=self.evaluate)
+        save_valid_checkpoint(out, 800)
+        (out / "checkpoint-838" / "training_state.pt").write_text("tor")
+        self.assertEqual(self.recover(), [(None, ["checkpoint-800"], True)])
+        self.assertEqual(self.aside(out), [".damaged-checkpoint-838"])
+        # The old answers belong to the checkpoint that is gone.
+        self.assertEqual(self.aside(self.root / "runs" / "m5-eval-m32-control-seed42" / "cal_a662"), [".replaced-sprime"])
+        self.assertEqual(self.recover(), [])
+
+    def test_a_drive_error_renames_nothing(self):
+        out = rs.training_dir(self.root, "control")
+        save_valid_checkpoint(out, 100)
+        (save_valid_checkpoint(out, 200) / "COMPLETE").unlink()
+        before = set(tree(out))
+        with patch("src.training.checkpoint_sync.digest", side_effect=OSError(5, "Input/output error")), \
+                self.assertRaisesRegex(SystemExit, "STOPPED: Drive could not be read"):
+            self.recover()
+        with patch.object(rs.os, "walk", side_effect=OSError(107, "not connected")), \
+                self.assertRaisesRegex(SystemExit, "STOPPED: Drive could not be read"):
+            (out / "checkpoint-100" / "COMPLETE").unlink()
+            before.discard("checkpoint-100/COMPLETE")
+            self.recover()
+        self.assertEqual(set(tree(out)), before)
+
+    def test_a_torn_log_line_does_not_swallow_the_next_launch(self):
+        out = rs.training_dir(self.root, "control")
+        save_valid_checkpoint(out, 100)
+        (out / "metrics.jsonl").write_text('{"step": 101, "lo')
+        self.recover()
+        self.assertIn("config", [r.get("event") for r in rs.read_metrics(out)])
+
+    def test_torn_results_are_set_aside_and_rebuilt(self):
         self.finish("control", 838)
         results = self.root / "runs" / "m5-eval-m32-control-seed42" / "cal_a662" / "sprime"
-        results.mkdir(parents=True)
-        (results / "predictions.jsonl").write_text("")
-        with self.assertRaisesRegex(SystemExit, "was cut"):
-            self.run_screen()
+        for damage, files in ((lambda: (results / "cost.json").unlink(), {"predictions.jsonl", "metrics.json"}),
+                              (lambda: (results / "cost.json").write_text('{"ca'), {"predictions.jsonl", "metrics.json", "cost.json"}),
+                              (lambda: (results / "predictions.jsonl").write_text("{}\n"), {"predictions.jsonl", "metrics.json", "cost.json"}),
+                              (lambda: [(results / "cost.json").unlink(), (results / "meta.json").write_text("{")],
+                               {"predictions.jsonl", "metrics.json", "meta.json"})):
+            write_results(results)
+            (results / "meta.json").write_text("{}")
+            (results / "generations.partial.jsonl").write_text("kept")
+            damage()
+            self.assertEqual(self.recover(), [])
+            self.assertEqual(self.aside(results), sorted(f".damaged-{name}" for name in files))
+            self.assertTrue(rs.evaluation_finished(results))
+            self.assertEqual((results / "generations.partial.jsonl").read_text(), "kept")
+            shutil.rmtree(results)
+
+    def test_short_training_stops(self):
+        with self.assertRaisesRegex(SystemExit, "ended before"):
+            self.run_screen(train=lambda *a: self.finish("control", 20))
 
     def test_epoch_length_is_read_from_the_training_log(self):
         self.finish("len3072", 901)
@@ -476,21 +648,75 @@ class TestRunOwner(unittest.TestCase):
         self.assertNotIn(run_owner.ENV, os.environ)
         run_owner.check_owner()
 
+    def wait(self, ready):
+        deadline = time.time() + 20
+        while not ready() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready())
+
+    def beat_time(self):
+        try:
+            return run_owner._load(self.folder)["heartbeat"]
+        except run_owner.UNREADABLE:
+            return 0
+
     def test_heartbeat_is_refreshed_but_never_over_a_newer_launch(self):
         with patch.object(run_owner, "BEAT_S", 0.02), contextlib.redirect_stdout(io.StringIO()), \
                 run_owner.owned([self.folder]):
             self.write(heartbeat=time.time() - 600)
-            deadline = time.time() + 20
-            while run_owner._read(self.folder)[2] < time.time() - 300 and time.time() < deadline:
-                time.sleep(0.05)
+            self.wait(lambda: self.beat_time() > time.time() - 300)
             run_owner.check_owner()
             deadline = time.time() + 20  # A heartbeat already past its check may still land once.
-            while run_owner._read(self.folder)[1] != "newer" and time.time() < deadline:
+            while run_owner._load(self.folder)["launch"] != "newer" and time.time() < deadline:
                 self.write(launch="newer")
                 time.sleep(0.2)
             with self.assertRaisesRegex(run_owner.OwnershipLost, "newer launch"):
                 run_owner.check_owner()
-        self.assertEqual(run_owner._read(self.folder)[1], "newer")
+        self.assertEqual(run_owner._load(self.folder)["launch"], "newer")  # Not released over the newer one either.
+        self.assertFalse(run_owner._load(self.folder)["released"])
+
+    def test_one_failed_heartbeat_write_changes_nothing(self):
+        real, failures = Path.write_text, []
+
+        def fail_once(path, text, *args, **kwargs):
+            if "owner" in path.name and not failures:
+                failures.append(1)
+                real(path, "")
+                raise OSError(5, "Input/output error")
+            return real(path, text, *args, **kwargs)
+        with patch.object(run_owner, "BEAT_S", 0.3), contextlib.redirect_stdout(io.StringIO()) as output, \
+                run_owner.owned([self.folder]):
+            started = self.beat_time()
+            with patch.object(Path, "write_text", fail_once):
+                self.wait(lambda: failures)
+                run_owner.check_owner(wait_s=0)  # The old file is still whole.
+                self.wait(lambda: self.beat_time() > started)
+            run_owner.check_owner(wait_s=0)
+        self.assertIn("next try", output.getvalue())
+
+    def test_a_missing_or_torn_owner_file_is_written_again(self):
+        path = self.folder / "owner.json"
+        with patch.object(run_owner, "BEAT_S", 0.3), contextlib.redirect_stdout(io.StringIO()), \
+                run_owner.owned([self.folder]):
+            for damage in (path.unlink, lambda: path.write_text("")):
+                damage()
+                run_owner.check_owner(wait_s=20)  # Waits for the heartbeat instead of stopping the training.
+                self.assertGreater(self.beat_time(), 0)
+
+    def test_a_launch_silent_for_too_long_never_writes_again(self):
+        launch = "a" * 32
+        for damage in (lambda path: None, lambda path: path.unlink()):  # A takeover may not be visible here yet.
+            run_owner._write(self.folder, launch)
+            damage(self.folder / "owner.json")
+            with self.assertRaisesRegex(run_owner.OwnershipLost, "no heartbeat"):
+                run_owner._refresh(self.folder, launch, time.time() - run_owner.STALE_S)
+
+    def test_a_child_that_outlives_its_command_stops(self):
+        with run_owner.owned([self.folder]):
+            child = os.environ[run_owner.ENV]
+        self.assertTrue(run_owner._load(self.folder)["released"])
+        with patch.dict(os.environ, {run_owner.ENV: child}), self.assertRaisesRegex(run_owner.OwnershipLost, "released"):
+            run_owner.check_owner()
 
     def test_a_silent_launch_stops_itself(self):
         with run_owner.owned([self.folder]):
@@ -499,7 +725,7 @@ class TestRunOwner(unittest.TestCase):
                 run_owner.check_owner()
             (self.folder / "owner.json").write_text("")
             with self.assertRaisesRegex(run_owner.OwnershipLost, "cannot read"):
-                run_owner.check_owner(attempts=1)
+                run_owner.check_owner(wait_s=0)
 
     def test_torn_owner_file_counts_by_its_time(self):
         path = self.folder / "owner.json"
@@ -622,7 +848,7 @@ class TestTrainer(unittest.TestCase):
         def lose(*args):
             calls.append(1)
             if len(calls) == 3:
-                run_owner._write([self.root / "out"], "newer")
+                run_owner._write(self.root / "out", "newer")
                 lost.update(tree(self.root / "out"))
             return real(*args)
         with run_owner.owned([self.root / "out"]), patch.object(trainer, "_optimizer_update", lose), \
@@ -632,6 +858,22 @@ class TestTrainer(unittest.TestCase):
         self.assertIn("checkpoint-2/COMPLETE", lost)
         with run_owner.owned([self.root / "out"]):
             self.assertEqual(self.train(max_steps=6, resume_from_checkpoint="latest")[1]["optimizer_steps"], 6)
+
+    def test_a_run_with_a_damaged_checkpoint_trains_to_the_same_weights(self):
+        whole, _ = self.train("whole", max_steps=6)
+        self.train(max_steps=4, save_steps=2)
+        (self.root / "out" / "checkpoint-4" / "COMPLETE").unlink()
+        with self.assertRaises(FileExistsError):  # Without the repair.
+            self.train(max_steps=6, save_steps=2, resume_from_checkpoint="latest")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rs.repair_training(self.root / "out")
+        resumed, result = self.train(max_steps=6, save_steps=2, resume_from_checkpoint="latest")
+        torch.testing.assert_close(whole, resumed, rtol=0, atol=0)
+        self.assertEqual({p.name for p in (self.root / "out").glob("checkpoint-*")},
+                         {"checkpoint-2", "checkpoint-4", "checkpoint-6"})
+        with self.assertRaisesRegex(FileNotFoundError, "No valid compatible"):  # Valid, but another configuration.
+            rs.repair_training(self.root / "out")
+            self.train(max_steps=8, lambda_jepa=0.4, resume_from_checkpoint="latest")
 
     def test_other_rank_is_refused_on_resume(self):
         source = self.train(max_steps=1)[1]["checkpoint_path"]
@@ -728,13 +970,29 @@ class TestEvaluationOptions(unittest.TestCase):
         def generate(question, schema, evidence):
             calls.append(1)
             if len(calls) == 3:
-                run_owner._write([self.root / "r"], "newer")
+                run_owner._write(self.root / "r", "newer")
             return dict(sql="SELECT 0", tokens_in=1, tokens_out=1, overlength=False)
         with run_owner.owned([self.root / "r"]), self.assertRaisesRegex(run_owner.OwnershipLost, "newer launch"):
             self.evaluate("r", generate_fn=generate)
         results = self.root / "r" / "cal_a300" / "full"
         self.assertEqual(len((results / "generations.partial.jsonl").read_text().splitlines()), 2)
         self.assertFalse((results / "predictions.jsonl").exists())
+
+    def test_results_cut_before_the_last_file_are_rebuilt_without_the_model(self):
+        config = rs.screen_config("control")
+        checkpoint, results = self.adapter, rs.results_dir("control", config, self.root)
+        run = results.parents[1].relative_to(self.root)
+        self.evaluate(str(run), split="cal_a662", mode="sprime")
+        whole = {name: (results / name).read_bytes() for name in ("predictions.jsonl", "metrics.json", "cost.json")}
+        (results / "cost.json").unlink()
+
+        def no_model(*args):
+            raise AssertionError("an answer was generated again")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rs.evaluate_checkpoint("control", config, self.root, checkpoint,
+                                   lambda args: self.evaluate(str(run), split="cal_a662", mode="sprime", generate_fn=no_model))
+        self.assertEqual({name: (results / name).read_bytes() for name in whole}, whole)
+        self.assertEqual(len(list(results.glob(".damaged-*"))), 2)
 
     def test_meta_records_the_environment(self):
         meta = self.evaluate("r", "--limit", "2")[1]
