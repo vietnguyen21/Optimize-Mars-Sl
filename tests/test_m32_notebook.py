@@ -38,12 +38,12 @@ sys.exit(code)
 PASS = {"check20": ["CHECK20_OK m3-m32-check20-seed42: proof", 0], "control": ["SCREEN_DONE control results", 0]}
 
 
-def cells():
-    return json.loads(NOTEBOOK.read_text("utf-8"))["cells"]
+def cells(notebook=NOTEBOOK):
+    return json.loads(notebook.read_text("utf-8"))["cells"]
 
 
-def code_cells():
-    return ["".join(c["source"]) for c in cells() if c["cell_type"] == "code"]
+def code_cells(notebook=NOTEBOOK):
+    return ["".join(c["source"]) for c in cells(notebook) if c["cell_type"] == "code"]
 
 
 class NotebookFileTests(unittest.TestCase):
@@ -64,7 +64,10 @@ class NotebookFileTests(unittest.TestCase):
         self.assertNotRegex(NOTEBOOK.read_text("utf-8").lower(), r"bird.?dev|test\.jsonl")
 
 
-class RunAllTests(unittest.TestCase):
+class NotebookHarness(unittest.TestCase):
+    """Runs a notebook without Colab; also used for the screen notebooks (test_m32_screen_notebooks.py)."""
+    notebook, screen, plan, auth = NOTEBOOK, "control", PASS, None
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # Windows: git objects are read-only.
         self.addCleanup(tmp.cleanup)
@@ -92,7 +95,7 @@ class RunAllTests(unittest.TestCase):
         """Runs the cells in order and stops at the first error, as Run all does. Returns (completed cells, output).
 
         start: first cell, for a member who starts one by hand. drive_error: the Drive call that raises."""
-        (self.work / "plan.json").write_text(json.dumps(plan or PASS))
+        (self.work / "plan.json").write_text(json.dumps(plan or self.plan))
         (self.work / "version.py").write_text(f"__version__ = '{torch}'")
         self.drive = types.SimpleNamespace(mounted=0, flushed=0)
 
@@ -105,7 +108,7 @@ class RunAllTests(unittest.TestCase):
         self.drive.mount = drive_call("mount", "mounted")
         self.drive.flush_and_unmount = drive_call("flush_and_unmount", "flushed")
         colab = types.ModuleType("google.colab")
-        colab.drive = self.drive
+        colab.drive, colab.auth = self.drive, self.auth
         google = types.ModuleType("google")
         google.colab = colab
         spec = types.SimpleNamespace(origin=str(self.work / "__init__.py"))
@@ -113,7 +116,7 @@ class RunAllTests(unittest.TestCase):
         with patch.dict(sys.modules, {"google": google, "google.colab": colab}), contextlib.redirect_stdout(out), \
                 patch.dict(os.environ, COLAB_RELEASE_TAG=RELEASE), patch("platform.python_version", lambda: python), \
                 patch("importlib.util.find_spec", lambda name: spec), patch("subprocess.getoutput", lambda command: gpu):
-            for source in code_cells()[start:]:
+            for source in code_cells(self.notebook)[start:]:
                 for old, new in ((COMMIT, self.commit), (URL, self.origin.as_posix()),
                                  ("Path('/content/", f"Path('{(self.work / 'content').as_posix()}/")):
                     source = source.replace(old, new)
@@ -134,7 +137,8 @@ class RunAllTests(unittest.TestCase):
         self.assertRegex(lines[0], pattern)
 
     def write_results(self, correct=300, metrics_ex=None, n=662, torn=b""):
-        train, evaluation = (self.root / "runs" / name for name in ("m3-m32-control-seed42", "m5-eval-m32-control-seed42"))
+        train, evaluation = (self.root / "runs" / name for name in (
+            f"m3-m32-{self.screen}-seed42", f"m5-eval-m32-{self.screen}-seed42"))
         result = evaluation / "cal_a662" / "sprime"
         (train / "train" / "sft_jepa_3b").mkdir(parents=True)
         result.mkdir(parents=True)
@@ -153,6 +157,8 @@ class RunAllTests(unittest.TestCase):
             dict(torch="T-meta", gpu="G-meta", runtime=dict(python="P-meta", colab_release="R-meta"))))
         (result / "cost.json").write_text("{}")
 
+
+class RunAllTests(NotebookHarness):
     def test_a_wrong_runtime_stops_before_drive_and_clone(self):
         for wrong in (dict(torch="2.9.0+cu126"), dict(python="3.13.1"), dict(gpu="Tesla P100"), dict(gpu="")):
             with self.subTest(wrong):
