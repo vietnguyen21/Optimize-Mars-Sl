@@ -14,12 +14,12 @@ from src.training import screen_data
 from tests import test_m32_notebook as t97
 
 FOLDER = t97.NOTEBOOK.parent
-UNSET = "CHUA_DIEN"  # The Leader writes the commit here before the push.
+CODE = "47afcf1b0b268ad4f18faa2b0f1c568c9b2fff7f"  # The code commit that passed qa.
 
 
 class LeaderNotebookChecks:
     def run_all(self, *args, unset=False, **kwargs):
-        with patch.object(t97, "COMMIT", "NONE" if unset else UNSET):
+        with patch.object(t97, "COMMIT", CODE), patch.object(self, "commit", "CHUA_DIEN" if unset else self.commit):
             return super().run_all(*args, **kwargs)
 
     def test_file(self):
@@ -34,8 +34,9 @@ class LeaderNotebookChecks:
             ast.parse("".join(cell["source"]))
             self.assertEqual((cell["cell_type"], cell["outputs"], cell["execution_count"]), ("code", [], None))
         self.assertEqual("".join(notebook["cells"][2]["source"]), "".join(model["cells"][2]["source"]))  # Fetches the code.
-        self.assertEqual(re.findall(r"^COMMIT = '(\w+)'", t97.code_cells(self.notebook)[0], re.M), [UNSET])
-        self.assertNotRegex(raw.lower(), r"bird.?dev|test\.jsonl|[\w.]+@[\w.]+|hf_|\b[0-9a-f]{40}\b")
+        self.assertEqual(re.findall(r"^COMMIT = '(\w+)'", t97.code_cells(self.notebook)[0], re.M), [CODE])
+        self.assertEqual(re.findall(r"\b[0-9a-f]{40}\b", raw), [CODE])
+        self.assertNotRegex(raw.lower(), r"bird.?dev|test\.jsonl|[\w.]+@[\w.]+|hf_")
         text = "".join(notebook["cells"][0]["source"])
         for part in ("2026.07", "DỪNG", "HOÀN TẤT", "Bị ngắt", "COMMIT", self.run_id):
             self.assertIn(part, text)
