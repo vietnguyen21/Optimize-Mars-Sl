@@ -21,7 +21,7 @@ NOTEBOOKS = {"cosine": "M32_THANH_COSINE.ipynb", "rank64": "M32_DUC_RANK64.ipynb
              "epoch2": "M32_DUC_EPOCH2.ipynb", "schema": "M32_VIET_SCHEMA.ipynb", "trace": "M32_TRANG_TRACE.ipynb",
              "len3072": "M32_THU_LEN3072.ipynb"}
 CONTROLS = {43: "M32_THANH_CONTROL43.ipynb", 44: "M32_TINH_CONTROL44.ipynb"}
-CODE = "CHUA_DIEN"  # COMMIT of the notebooks of phase B2 and of the controls; the Leader writes the commit there and here after qa.
+CODE = "290095a34759d6ea16defffa6e4b41d38d1f0987"  # COMMIT of the notebooks of phase B2 and of the controls.
 UNSET = "CHUA_DIEN"
 GB = 2**30
 # The only lines a shared cell may have on top of the T97 notebook.
