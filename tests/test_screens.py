@@ -24,6 +24,7 @@ from src.training import run_owner
 from src.training import train_sft_generator as trainer
 from src.training.checkpoint_sync import CheckpointSync
 from src.training.runtime import build_prompt, check_prompt_format, load_causal_model
+from src.training.screen_data import output_cap
 from src.training.train_sft_generator import (CompletionOnlyDataCollator, cosine_warmup_factor,
                                               optional_training_kwargs, run_sft_training, schedule_contract,
                                               steps_per_epoch)
@@ -216,16 +217,45 @@ class TestFrozenTable(unittest.TestCase):
         self.assertEqual(found, recorded)
 
     def test_schema_screen_evaluates_with_the_richer_text(self):
-        args = rs.evaluation_args("schema", {**rs.CONTROL, **rs.FACTORS["schema"]}, Path("/d"), Path("/d/c"))
+        args = rs.evaluation_args("schema", rs.screen_config("schema"), Path("/d"), Path("/d/c"))
         options = dict(zip(args[::2], args[1::2]))
         self.assertEqual([options[k] for k in ("--schema-mode", "--max-prompt-length", "--max-new-tokens")],
                          ["sprime_rich", "3072", "256"])
         self.assertTrue(options["--sprime-file"].endswith("s_prime_cal_a.jsonl"))
 
     def test_unfinished_screens_stop(self):
-        for name in ("schema", "trace", "longcot"):
-            with self.assertRaisesRegex(SystemExit, "phase B"):
-                rs.screen_config(name)
+        with self.assertRaisesRegex(SystemExit, "longcot is not ready"):
+            rs.screen_config("longcot")
+
+    def test_frozen_files_of_the_schema_and_trace_screens(self):
+        schema, trace = rs.screen_config("schema"), rs.screen_config("trace")
+        folder = "runs/m7-m32-data-seed42/47afcf1b0b26"
+        self.assertEqual([schema[k] for k in ("sft_data", "sft_sha256", "expected_rows", "max_length", "max_prompt_length",
+                                              "schema_mode", "max_new_tokens", "max_steps")],
+                         [f"{folder}/sft_schema.jsonl", "121257cc6ea430f2b19754c5568dfc9cea2c25b6bf8047e2da877c3b4b4e3ddd",
+                          6697, 3072, 3072, "sprime_rich", 256, 838])
+        self.assertEqual([trace[k] for k in ("sft_data", "sft_sha256", "expected_rows", "max_length", "max_prompt_length",
+                                             "schema_mode", "max_new_tokens", "max_steps")],
+                         [f"{folder}/sft_trace.jsonl", "32577c8914179bff4a9efea496b0c50be0aabae42f26e5fc4dc4e591412194f0",
+                          6697, 2048, 2048, "sprime", 512, 838])
+        self.assertEqual(output_cap(381), trace["max_new_tokens"])  # 381: longest completion in report.json of the build.
+        self.assertEqual({rs.screen_config(name)["seed"] for name in ("schema", "trace", "len3072")}, {42})
+
+    @unittest.skipIf(torch is None, "PyTorch not installed")
+    def test_another_data_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(torch, "__version__", rs.CONTROL["torch"]), \
+                patch.object(torch.cuda, "is_available", lambda: True):
+            root = Path(tmp)
+            for name in ("control", "schema", "trace", "len3072"):
+                config = rs.screen_config(name)
+                files = [root / config["sft_data"], root / config["sprime_file"]]
+                for path in files:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(path.name.encode())
+                hashes = [hashlib.sha256(path.name.encode()).hexdigest() for path in files]
+                rs.check_inputs(dict(config, sft_sha256=hashes[0], sprime_sha256=hashes[1]), root)
+                with self.assertRaisesRegex(SystemExit, f"{files[0].name} differs from the frozen sha256"):
+                    rs.check_inputs(dict(config, sprime_sha256=hashes[1]), root)
 
     def test_control_reaches_the_trainer_as_the_b4_recipe(self):
         def kwargs(name):
@@ -236,6 +266,8 @@ class TestFrozenTable(unittest.TestCase):
         self.assertEqual(kwargs("rank64"), dict(B4_KWARGS, lora_rank=64))
         self.assertEqual(kwargs("epoch2"), dict(B4_KWARGS, max_steps=1676))
         self.assertEqual(kwargs("len3072"), dict(B4_KWARGS, max_length=3072, max_steps=897))
+        self.assertEqual(kwargs("schema"), dict(B4_KWARGS, max_length=3072))
+        self.assertEqual(kwargs("trace"), B4_KWARGS)
         self.assertEqual(kwargs("chat"), B4_KWARGS)
         self.assertEqual(rs.training_env(rs.screen_config("chat"), Path("/d"))["PROMPT_FORMAT"], "v2chat")
 
@@ -743,25 +775,13 @@ class TestRunScreen(unittest.TestCase):
         self.assertLessEqual(picked["prompt_tokens"], lengths[1])
         self.assertEqual(picked["prompt_tokens"], 1 + len(build_prompt("q" * 60, "s")))
 
-    def test_phase_b_screens_run_once_their_files_are_frozen(self):
-        code = ("import sys; from scripts.colab import run_screen as rs; "
-                "rs.FACTORS[sys.argv[1]].update(sft_data='x', sft_sha256='x', max_new_tokens=512); "
-                "rs.RUNS[sys.argv[1]] = rs.FACTORS[sys.argv[1]]; rs.cpu_check(sys.argv[1])")
-        if torch is None:
-            self.skipTest("PyTorch not installed")
-        for name in ("schema", "trace"):
-            result = subprocess.run([sys.executable, "-c", code, name], capture_output=True, text=True, encoding="utf-8",
-                                    cwd=REPO, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-            self.assertIn(f"CPU_CHECK_OK {name} checkpoint-4", result.stdout)
-
     @unittest.skipIf(torch is None, "PyTorch not installed")
     def test_cpu_mode_cuts_and_resumes(self):
         try:
             import tokenizers, transformers  # noqa: F401,E401
         except ImportError:
             self.skipTest("Transformers required")
-        for name, last, cuts in (("epoch2", 8, 2), ("len3072", 4, 2), ("gold_tables", 4, 1), ("check20", None, 0),
+        for name, last, cuts in (("epoch2", 8, 2), ("schema", 4, 2), ("trace", 4, 2), ("len3072", 4, 2), ("gold_tables", 4, 1), ("check20", None, 0),
                                  ("mem3072", None, 0)):
             result = subprocess.run([sys.executable, str(REPO / "scripts" / "colab" / "run_screen.py"), "--screen", name,
                                      "--cpu-check"], capture_output=True, text=True, encoding="utf-8", cwd=REPO,

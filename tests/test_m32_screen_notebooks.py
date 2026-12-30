@@ -1,4 +1,4 @@
-"""T99: the run-all notebooks of four screens, run with the fake run_screen.py of the T97 test (no Colab, no GPU)."""
+"""T99, T98 phase B2: the run-all notebooks of the screens, run with the fake run_screen.py of the T97 test (no Colab, no GPU)."""
 import ast
 import contextlib
 import io
@@ -18,14 +18,22 @@ from tests.test_screens import save_valid_checkpoint, tree, write_results
 
 FOLDER = t97.NOTEBOOK.parent
 NOTEBOOKS = {"cosine": "M32_THANH_COSINE.ipynb", "rank64": "M32_DUC_RANK64.ipynb", "chat": "M32_HOANG_CHAT.ipynb",
-             "epoch2": "M32_DUC_EPOCH2.ipynb"}
+             "epoch2": "M32_DUC_EPOCH2.ipynb", "schema": "M32_VIET_SCHEMA.ipynb", "trace": "M32_TRANG_TRACE.ipynb",
+             "len3072": "M32_THU_LEN3072.ipynb"}
+CODE = "CHUA_DIEN"  # COMMIT of the notebooks of phase B2; the Leader writes the commit there and here after qa.
+UNSET = "CHUA_DIEN"
 GB = 2**30
 # The only lines a shared cell may have on top of the T97 notebook.
+PHASE_B = ("if not re.fullmatch('[0-9a-f]{40}', COMMIT): stop(", "if any(re.search(r'CUDA (error: )?out of memory'",
+           "stop(f'hết bộ nhớ GPU ở m3-m32-{screen}-seed42. ", "cap = meta.get(", "at_cap = sum(", "Số câu trả lời chạm trần")
 EXTRA = {
     "cosine": ("rates = [", "rate = f'", "Learning rate lớn nhất / cuối: {rate}"),
     "rank64": ("if any(re.search(r'CUDA (error: )?out of memory'", "stop(f'hết bộ nhớ GPU ở m3-m32-{screen}-seed42: "),
     "chat": (),
     "epoch2": (),
+    "schema": PHASE_B,
+    "trace": PHASE_B,
+    "len3072": PHASE_B,
 }
 # One more cell before the run cell: the name it passes and its first line.
 OWN_CELL = {"rank64": ("disk", "# 3. Free space"), "epoch2": ("control", "# 3. The control must be finished")}
@@ -41,6 +49,9 @@ def shared_cells(name):
     total = [("{end.get('optimizer_steps', FILL)}",
               "{end.get('optimizer_steps', FILL)} (tính cả 838 bước của bản đối chứng)")] if name == "epoch2" else []
 
+    mode = [("/sprime/generations", "/sprime_rich/generations")] if name == "schema" else []
+    result = [("'cal_a662/sprime'", "'cal_a662/sprime_rich'")] if name == "schema" else []
+
     def rewrite(source, *pairs):
         for old, new in pairs:
             assert source.count(old) == 1, f"the T97 notebook no longer holds once: {old}"
@@ -53,16 +64,17 @@ def shared_cells(name):
         rewrite(machine, ("m3-m32-check20-seed42, rồi ", "")),
         code,
         rewrite(helpers, ("# 3. The 20-step check", f"# {3 + more}. The {name} screen: training, then cal-A 662"),
-                ("log thiếu bước cần so, hoặc Drive", "Drive"), *progress,
+                ("log thiếu bước cần so, hoặc Drive", "Drive"), *progress, *mode,
                 *([("need('code')", f"need('{own[0]}')")] if own else []))
         + f"run('{name}', {steps}, 'SCREEN_DONE {name}')\nprint('\\nĐã train và chấm xong lần thử {name}. Chờ ô cuối.')",
-        rewrite(report, ("# 5. ", f"# {4 + more}. "), ("need('control')", f"need('{name}')"), *total),
+        rewrite(report, ("# 5. ", f"# {4 + more}. "), ("need('control')", f"need('{name}')"), *total, *result),
     ]
 
 
 class ScreenNotebookChecks:
     """Every test of this class runs once per notebook."""
     ready = "20 bước đạt"  # The news the member waits for.
+    pinned, private = t97.COMMIT, "|token"
 
     def setUp(self):
         self.notebook = FOLDER / NOTEBOOKS[self.screen]
@@ -95,8 +107,9 @@ class ScreenNotebookChecks:
         for cell in notebook["cells"][1:]:
             ast.parse("".join(cell["source"]))
             self.assertEqual((cell["cell_type"], cell["outputs"], cell["execution_count"]), ("code", [], None))
-        self.assertEqual(re.findall(r"\b[0-9a-f]{40}\b", raw), [t97.COMMIT])
-        self.assertNotRegex(raw.lower(), r"bird.?dev|test\.jsonl|[\w.]+@[\w.]+|hf_|token|m32-check20|m32-control")
+        self.assertEqual(re.findall(r"\b[0-9a-f]{40}\b", raw), [self.pinned] if self.pinned != UNSET else [])
+        self.assertEqual(re.findall(r"^COMMIT = '(\w+)'", t97.code_cells(self.notebook)[0], re.M), [self.pinned])
+        self.assertNotRegex(raw.lower(), r"bird.?dev|test\.jsonl|[\w.]+@[\w.]+|hf_|m32-check20|m32-control" + self.private)
         self.assertEqual(set(re.findall(r"m32-([a-z0-9]+)-seed42", raw)), {self.screen})
         text = "".join(notebook["cells"][0]["source"])
         for part in ("20 phút", "2026.07", "T4", "DỪNG", "HOÀN TẤT", self.ready,
@@ -105,6 +118,7 @@ class ScreenNotebookChecks:
 
     def test_shared_cells_equal_the_t97_notebook(self):
         cells, extra = t97.code_cells(self.notebook), list(EXTRA[self.screen])
+        t97_commit_line = f"COMMIT = '{t97.COMMIT}'"  # test_file checks the commit itself.
         if self.screen in OWN_CELL:
             self.assertTrue(cells.pop(2).startswith(OWN_CELL[self.screen][1]))
         for cell, shared in zip(cells, shared_cells(self.screen), strict=True):
@@ -113,7 +127,7 @@ class ScreenNotebookChecks:
                 if extra and line.strip().startswith(extra[0]):
                     extra.pop(0)
                 else:
-                    kept.append(line)
+                    kept.append(t97_commit_line if line.startswith("COMMIT = ") else line)
             self.assertEqual("\n".join(kept), shared)
         self.assertEqual(extra, [])
 
@@ -250,6 +264,64 @@ class Rank64Tests(ScreenNotebookChecks, t97.NotebookHarness):
             passed, output = self.run_all(dict(rank64=[f"{line}\nSTAGE_SFT_FAILED", 1]))
             self.assertEqual(passed, 3)
             self.assertStopped(output, "báo Leader, không đổi rank")
+
+
+class PhaseBChecks(ScreenNotebookChecks):
+    """The notebooks of T98 phase B2: an open commit, an out-of-memory error that can be resumed, answers at the cap."""
+    ready, pinned, private = "một điểm", CODE, "|secret|access"
+
+    def run_all(self, *args, unset=False, **kwargs):
+        with patch.object(t97, "COMMIT", CODE), patch.object(self, "commit", UNSET if unset else self.commit):
+            return super().run_all(*args, **kwargs)
+
+    def write_results(self, *args, **kwargs):
+        with patch.object(self, "schema_mode", rs.screen_config(self.screen)["schema_mode"]):
+            super().write_results(*args, **kwargs)
+
+    def test_nothing_starts_without_a_commit(self):
+        passed, output = self.run_all(unset=True)
+        self.assertEqual((passed, self.drive.mounted, self.repo.exists(), self.calls()), (0, 0, False, []))
+        self.assertStopped(output, "chưa điền COMMIT")
+
+    def test_out_of_memory_stops_and_run_all_goes_on(self):
+        self.write_results()
+        # The first line as nbconvert prints it for an error in the kernel of Notebook 02.
+        for line in ("\x1b[1;31mOutOfMemoryError\x1b[0m: CUDA out of memory. Tried to allocate 20.00 MiB.",
+                     "RuntimeError: CUDA error: out of memory"):
+            passed, output = self.run_all({self.screen: [f"{line}\nSTAGE_SFT_FAILED", 1]})
+            self.assertEqual((passed, self.drive.flushed), (2, 0))
+            self.assertStopped(output, "hết bộ nhớ GPU.*Bấm Run all lại để chạy tiếp từ bản lưu.*hai lần.*gửi Leader")
+        self.assertEqual(self.run_all()[0], 4)
+        self.assertEqual(self.calls(), [f"--screen {self.screen}"] * 3)
+
+    def test_answers_at_the_cap_come_from_the_result_files(self):
+        self.write_results()  # 662 answers of 0 to 661 tokens, cap 600.
+        self.assertIn("\nSố câu trả lời chạm trần 600 token: 62 / 662\n", self.run_all()[1])
+
+    def test_progress_and_steps_are_those_of_the_screen(self):
+        self.write_results()
+        self.run_all()
+        config, runs = rs.screen_config(self.screen), self.root / "runs"
+        (rs.results_dir(self.screen, config, self.root) / "generations.partial.jsonl").write_text("{}\n{}\n")
+        ticks, out = iter([False, True]), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.namespace["watch"](self.screen, config["max_steps"], types.SimpleNamespace(wait=lambda seconds: next(ticks)))
+        self.assertIn(f"train: bước 2/{config['max_steps']} | chấm: 2/662 câu", out.getvalue())
+        self.assertIn(f"run('{self.screen}', {config['max_steps']}, ", t97.code_cells(self.notebook)[2])
+        self.assertIn(f"{config['max_steps']} bước", "".join(t97.cells(self.notebook)[0]["source"]))
+        self.assertEqual({p.name for p in runs.iterdir()}, {f"m3-m32-{self.screen}-seed42", f"m5-eval-m32-{self.screen}-seed42"})
+
+
+class SchemaTests(PhaseBChecks, t97.NotebookHarness):
+    screen = "schema"
+
+
+class TraceTests(PhaseBChecks, t97.NotebookHarness):
+    screen = "trace"
+
+
+class Len3072Tests(PhaseBChecks, t97.NotebookHarness):
+    screen = "len3072"
 
 
 class Epoch2Tests(ScreenNotebookChecks, t97.NotebookHarness):

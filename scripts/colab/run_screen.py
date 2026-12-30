@@ -56,14 +56,19 @@ CONTROL = dict(
     sprime_sha256="3a42211bf614eb1f4b99a3c64c165fb76ad2c33307a34e69cab167dce42eaa65",
     torch="2.11.0+cu128",  # Colab runtime 2026.07
 )
-# None in sft_data or max_new_tokens: not fixed yet (T98 phase B2), the screen cannot run.
+SCREEN_DATA = "runs/m7-m32-data-seed42/47afcf1b0b26"  # Built by scripts/build_screen_data.py at 47afcf1.
+# None in sft_data or max_new_tokens: not fixed yet, the screen cannot run.
 FACTORS = {
     "control": {},
     "cosine": dict(lr_schedule="cosine", warmup_steps=42),
     "epoch2": dict(start_from="control", max_steps=1676),
     "rank64": dict(lora_rank=64),
-    "schema": dict(sft_data=None, sft_sha256=None, max_length=3072, max_prompt_length=3072, schema_mode="sprime_rich"),
-    "trace": dict(sft_data=None, sft_sha256=None, max_new_tokens=None),
+    "schema": dict(sft_data=f"{SCREEN_DATA}/sft_schema.jsonl",
+                   sft_sha256="121257cc6ea430f2b19754c5568dfc9cea2c25b6bf8047e2da877c3b4b4e3ddd",
+                   max_length=3072, max_prompt_length=3072, schema_mode="sprime_rich"),
+    # 512: output_cap of src/training/screen_data.py for the longest completion of the file, 381 tokens.
+    "trace": dict(sft_data=f"{SCREEN_DATA}/sft_trace.jsonl",
+                  sft_sha256="32577c8914179bff4a9efea496b0c50be0aabae42f26e5fc4dc4e591412194f0", max_new_tokens=512),
     "len3072": dict(max_length=3072, max_steps=897, expected_rows=7176),  # ceil(7,176 / 8) steps: one pass, as the control
     "chat": dict(prompt_format="v2chat"),
     "longcot": dict(sft_data=None, sft_sha256=None, max_new_tokens=None),
@@ -83,7 +88,7 @@ RUNS = {**FACTORS, **DIAGNOSTICS, "check20": CHECK20, "mem3072": MEM3072}
 def screen_config(name: str) -> Dict[str, object]:
     config = {**CONTROL, **RUNS[name]}
     if config["sft_data"] is None or config["max_new_tokens"] is None:
-        raise SystemExit(f"Screen {name} is not ready: T98 phase B has not fixed its data file and settings yet.")
+        raise SystemExit(f"Screen {name} is not ready: its data file and settings are not fixed yet.")
     return config
 
 

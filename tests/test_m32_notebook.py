@@ -67,6 +67,7 @@ class NotebookFileTests(unittest.TestCase):
 class NotebookHarness(unittest.TestCase):
     """Runs a notebook without Colab; also used for the screen notebooks (test_m32_screen_notebooks.py)."""
     notebook, screen, plan, auth = NOTEBOOK, "control", PASS, None
+    schema_mode = "sprime"
     code = {"scripts/colab/run_screen.py": FAKE_RUNNER}  # Files of the cloned repository.
 
     def setUp(self):
@@ -141,7 +142,7 @@ class NotebookHarness(unittest.TestCase):
     def write_results(self, correct=300, metrics_ex=None, n=662, torn=b""):
         train, evaluation = (self.root / "runs" / name for name in (
             f"m3-m32-{self.screen}-seed42", f"m5-eval-m32-{self.screen}-seed42"))
-        result = evaluation / "cal_a662" / "sprime"
+        result = evaluation / "cal_a662" / self.schema_mode
         (train / "train" / "sft_jepa_3b").mkdir(parents=True)
         result.mkdir(parents=True)
         log = [dict(event="config"), dict(step=1, peak_vram_bytes=5 * 2**30), dict(step=2, peak_vram_bytes=None),
@@ -153,10 +154,10 @@ class NotebookHarness(unittest.TestCase):
             for stamp in stamps:
                 (folder / f"launch-{stamp}.json").write_text(json.dumps(dict(started=stamp)))
         (result / "predictions.jsonl").write_bytes(
-            "".join(json.dumps(dict(ex=i < correct, peak_vram_bytes=3 * 2**30)) + "\n" for i in range(n)).encode() + torn)
+            "".join(json.dumps(dict(ex=i < correct, peak_vram_bytes=3 * 2**30, tokens_out=i)) + "\n" for i in range(n)).encode() + torn)
         (result / "metrics.json").write_text(json.dumps(dict(n=n, ex=metrics_ex or 100.0 * correct / n)))
         (result / "meta.json").write_text(json.dumps(
-            dict(torch="T-meta", gpu="G-meta", runtime=dict(python="P-meta", colab_release="R-meta"))))
+            dict(torch="T-meta", gpu="G-meta", max_new_tokens=600, runtime=dict(python="P-meta", colab_release="R-meta"))))
         (result / "cost.json").write_text("{}")
 
 
