@@ -257,11 +257,33 @@ class TestFrozenTable(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, f"{files[0].name} differs from the frozen sha256"):
                     rs.check_inputs(dict(config, sprime_sha256=hashes[1]), root)
 
+    def test_the_control_of_another_seed_differs_only_in_the_seed(self):
+        root = Path("/d")
+
+        def record(seed):
+            config = rs.screen_config("control", seed)
+            args = rs.evaluation_args("control", config, root, Path("/d/c"))
+            return config, rs.training_env(config, root), dict(zip(args[::2], args[1::2]))
+        for seed in (43, 44):
+            changed = [{k: new[k] for k in new.keys() | old.keys() if new[k] != old[k]} for old, new in zip(record(42), record(seed))]
+            self.assertEqual(changed, [dict(seed=seed), dict(SEED=str(seed)), {
+                "--seed": str(seed), "--run-dir": str(root / "runs" / f"m5-eval-m32-control-seed{seed}")}])
+            self.assertEqual(rs.train_run_id("control", seed), f"m3-m32-control-seed{seed}")
+        self.assertEqual(rs.screen_config("control", 42), {**rs.CONTROL})
+
+    def test_no_other_name_and_no_other_seed_is_accepted(self):
+        for name in rs.RUNS:
+            for seed in (0, 41, 43, 44, 45):
+                if (name, seed) not in (("control", 43), ("control", 44)):
+                    with self.assertRaisesRegex(SystemExit, f"Refusing {name} with seed {seed}"):
+                        rs.screen_config(name, seed)
+
     def test_control_reaches_the_trainer_as_the_b4_recipe(self):
-        def kwargs(name):
-            pairs = [f"{k}={v}" for k, v in rs.training_env(rs.screen_config(name), Path("/d")).items()]
+        def kwargs(name, seed=42):
+            pairs = [f"{k}={v}" for k, v in rs.training_env(rs.screen_config(name, seed), Path("/d")).items()]
             return notebook02_kwargs(build_env("sft", "/d", "r", parse_overrides(pairs), False, base={}))
         self.assertEqual(kwargs("control"), B4_KWARGS)
+        self.assertEqual(kwargs("control", 43), dict(B4_KWARGS, seed=43))
         self.assertEqual(kwargs("cosine"), dict(B4_KWARGS, lr_schedule="cosine", warmup_steps=42))
         self.assertEqual(kwargs("rank64"), dict(B4_KWARGS, lora_rank=64))
         self.assertEqual(kwargs("epoch2"), dict(B4_KWARGS, max_steps=1676))
@@ -306,6 +328,37 @@ class TestRunScreen(unittest.TestCase):
         self.assertEqual({p.name for p in (self.root / "runs").iterdir()},
                          {"m3-m32-control-seed42", "m5-eval-m32-control-seed42"})
         self.run_screen()  # train and evaluate are None: calling them would fail.
+
+    def test_a_control_of_another_seed_resumes_in_its_own_folders(self):
+        self.finish("control", 838)
+        self.trace()
+        before, seen = tree(self.root), []
+        out = rs.training_dir(self.root, "control", 43)
+
+        def run(train, evaluate=None):
+            with contextlib.redirect_stdout(io.StringIO()):
+                return rs.run_screen("control", rs.screen_config("control", 43), self.root, self.PROVENANCE, train, evaluate)
+
+        def cut(run_id, env):
+            seen.append((run_id, env["SEED"], env.get("RESUME_FROM_CHECKPOINT")))
+            save_valid_checkpoint(out, 100)
+            raise RuntimeError("cut")
+
+        def rest(run_id, env):
+            seen.append((run_id, env["SEED"], env.get("RESUME_FROM_CHECKPOINT")))
+            self.assertTrue((out / "checkpoint-100").is_dir())
+            save_valid_checkpoint(out, 838)
+            (out / "metrics.jsonl").write_text(json.dumps(dict(event="finished", optimizer_steps=838)) + "\n")
+        with self.assertRaises(RuntimeError):
+            run(cut)
+        results = run(rest, self.evaluate)
+        self.assertEqual(run(None), results)  # Finished: nothing runs again.
+        self.assertEqual(seen, [("m3-m32-control-seed43", "43", None)] * 2)
+        self.assertEqual(results, self.root / "runs" / "m5-eval-m32-control-seed43" / "cal_a662" / "sprime")
+        self.assertEqual({p.name for p in (self.root / "runs").iterdir()},
+                         {"m3-m32-control-seed42", "m3-m32-control-seed43", "m5-eval-m32-control-seed43"})
+        after = tree(self.root)
+        self.assertEqual({name: after[name] for name in before}, before)
 
     def test_other_commit_or_configuration_is_refused(self):
         self.finish("control", 838)
@@ -781,14 +834,14 @@ class TestRunScreen(unittest.TestCase):
             import tokenizers, transformers  # noqa: F401,E401
         except ImportError:
             self.skipTest("Transformers required")
-        for name, last, cuts in (("epoch2", 8, 2), ("schema", 4, 2), ("trace", 4, 2), ("len3072", 4, 2), ("gold_tables", 4, 1), ("check20", None, 0),
+        for name, last, cuts in (("control --seed 43", 4, 2), ("epoch2", 8, 2), ("schema", 4, 2), ("trace", 4, 2), ("len3072", 4, 2), ("gold_tables", 4, 1), ("check20", None, 0),
                                  ("mem3072", None, 0)):
-            result = subprocess.run([sys.executable, str(REPO / "scripts" / "colab" / "run_screen.py"), "--screen", name,
+            result = subprocess.run([sys.executable, str(REPO / "scripts" / "colab" / "run_screen.py"), "--screen", *name.split(),
                                      "--cpu-check"], capture_output=True, text=True, encoding="utf-8", cwd=REPO,
                                     env=dict(os.environ, PYTHONIOENCODING="utf-8"))
             self.assertEqual(result.returncode, 0, result.stderr[-2000:])
             self.assertEqual(result.stdout.count("simulated cut"), cuts)
-            self.assertIn(f"CPU_CHECK_OK {name} " + (f"checkpoint-{last}" if last else ""), result.stdout)
+            self.assertIn(f"CPU_CHECK_OK {name.split()[0]} " + (f"checkpoint-{last}" if last else ""), result.stdout)
             self.assertEqual("Training killed on purpose" in result.stdout, name == "check20")
 
 

@@ -67,7 +67,7 @@ class NotebookFileTests(unittest.TestCase):
 class NotebookHarness(unittest.TestCase):
     """Runs a notebook without Colab; also used for the screen notebooks (test_m32_screen_notebooks.py)."""
     notebook, screen, plan, auth = NOTEBOOK, "control", PASS, None
-    schema_mode = "sprime"
+    schema_mode, seed = "sprime", 42
     code = {"scripts/colab/run_screen.py": FAKE_RUNNER}  # Files of the cloned repository.
 
     def setUp(self):
@@ -141,7 +141,7 @@ class NotebookHarness(unittest.TestCase):
 
     def write_results(self, correct=300, metrics_ex=None, n=662, torn=b""):
         train, evaluation = (self.root / "runs" / name for name in (
-            f"m3-m32-{self.screen}-seed42", f"m5-eval-m32-{self.screen}-seed42"))
+            f"m3-m32-{self.screen}-seed{self.seed}", f"m5-eval-m32-{self.screen}-seed{self.seed}"))
         result = evaluation / "cal_a662" / self.schema_mode
         (train / "train" / "sft_jepa_3b").mkdir(parents=True)
         result.mkdir(parents=True)

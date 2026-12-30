@@ -5,6 +5,7 @@ Each screen changes one factor of the control. Rerunning the same command after 
 training and the evaluation; another commit or configuration under the same run id is refused. What a cut left damaged is
 renamed to .damaged-<name>-<UTC time>, never deleted.
 Outputs: <drive-root>/runs/m3-m32-<screen>-seed42/ (training) and runs/m5-eval-m32-<screen>-seed42/ (evaluation).
+--seed 43 and --seed 44 repeat the control only; their run ids end in that seed.
 owner.json in both folders keeps a second machine out while this one is alive (src/training/run_owner.py).
 
 Four more names are not screens:
@@ -18,6 +19,7 @@ Four more names are not screens:
 Example:
   python scripts/colab/run_screen.py --screen check20
   python scripts/colab/run_screen.py --screen control
+  python scripts/colab/run_screen.py --screen control --seed 43
   python scripts/colab/run_screen.py --screen cosine --cpu-check   # same flow, tiny random model, no Drive or GPU
 """
 
@@ -83,25 +85,30 @@ CHECK20_TOLERANCE = 0.001  # Largest absolute loss difference of a repeated step
 # Three steps: the last one follows a save, so it holds all a long run holds. Rows: 3 steps x 8.
 MEM3072 = dict(max_length=3072, max_prompt_length=3072, max_steps=3, save_steps=2, expected_rows=24, fitting_rows=7176)
 RUNS = {**FACTORS, **DIAGNOSTICS, "check20": CHECK20, "mem3072": MEM3072}
+SEED = CONTROL["seed"]
+CONTROL_SEEDS = (SEED, 43, 44)  # T97-S: the control is repeated, no screen is.
 
 
-def screen_config(name: str) -> Dict[str, object]:
-    config = {**CONTROL, **RUNS[name]}
+def screen_config(name: str, seed: int = SEED) -> Dict[str, object]:
+    if seed != SEED and (name != "control" or seed not in CONTROL_SEEDS):
+        raise SystemExit(f"Refusing {name} with seed {seed}: only the control runs with seeds {CONTROL_SEEDS}, "
+                         f"everything else with {SEED}.")
+    config = {**CONTROL, **RUNS[name], "seed": seed}
     if config["sft_data"] is None or config["max_new_tokens"] is None:
         raise SystemExit(f"Screen {name} is not ready: its data file and settings are not fixed yet.")
     return config
 
 
-def train_run_id(name: str) -> str:
-    return f"m3-m32-{name}-seed42"
+def train_run_id(name: str, seed: object = SEED) -> str:
+    return f"m3-m32-{name}-seed{seed}"
 
 
-def evaluation_dir(root: Path, name: str) -> Path:
-    return root / "runs" / f"m5-eval-m32-{name}-seed42"
+def evaluation_dir(root: Path, name: str, seed: object = SEED) -> Path:
+    return root / "runs" / f"m5-eval-m32-{name}-seed{seed}"
 
 
-def training_dir(root: Path, name: str) -> Path:
-    return root / "runs" / train_run_id(name) / "train" / "sft_jepa_3b"
+def training_dir(root: Path, name: str, seed: object = SEED) -> Path:
+    return root / "runs" / train_run_id(name, seed) / "train" / "sft_jepa_3b"
 
 
 def training_env(config: Dict[str, object], root: Path) -> Dict[str, str]:
@@ -117,7 +124,7 @@ def training_env(config: Dict[str, object], root: Path) -> Dict[str, str]:
 
 def evaluation_args(name: str, config: Dict[str, object], root: Path, checkpoint: Path) -> List[str]:
     sprime = ["--sprime-file", str(root / str(config["sprime_file"]))] if config["schema_mode"] != "gold_tables" else []
-    return ["--run-dir", str(evaluation_dir(root, name)), "--baseline", "b4",
+    return ["--run-dir", str(evaluation_dir(root, name, config["seed"])), "--baseline", "b4",
             "--split", str(config["split"]), "--checkpoint", str(checkpoint),
             "--schema-mode", str(config["schema_mode"]), *sprime,
             "--data-dir", str(root / "data"), "--prompt-format", str(config["prompt_format"]),
@@ -233,7 +240,7 @@ def control_checkpoint(name: str, config: Dict[str, object], root: Path, provena
 
 def start_checkpoint(name: str, config: Dict[str, object], root: Path, control: Optional[Path] = None) -> Optional[str]:
     """Explicit checkpoint for a first launch; None when run_stage decides (own checkpoint, or step 0)."""
-    out = training_dir(root, name)
+    out = training_dir(root, name, config["seed"])
     if has_checkpoint(out):
         return None
     if any(r.get("optimizer_updated") and r["step"] % config["save_steps"] == 0 for r in read_metrics(out)):
@@ -244,7 +251,7 @@ def start_checkpoint(name: str, config: Dict[str, object], root: Path, control: 
 
 def results_dir(name: str, config: Dict[str, object], root: Path) -> Path:
     folder = str(config["schema_mode"]) + ("_fp16" if config["base_weights"] == "fp16" else "")
-    return evaluation_dir(root, name) / str(config["split"]) / folder
+    return evaluation_dir(root, name, config["seed"]) / str(config["split"]) / folder
 
 
 def readable_json(path: Path) -> Optional[Dict[str, object]]:
@@ -291,9 +298,9 @@ def evaluate_checkpoint(name: str, config: Dict[str, object], root: Path, checkp
 def run_screen(name: str, config: Dict[str, object], root: Path, provenance: Dict[str, object],
                train: Callable[[str, Dict[str, str]], None], evaluate: Callable[[List[str]], None]) -> Path:
     """Training, then evaluation; finished parts are skipped. Returns the folder with the evaluation files."""
-    run_dir, out = root / "runs" / train_run_id(name), training_dir(root, name)
+    run_id, out = train_run_id(name, config["seed"]), training_dir(root, name, config["seed"])
     control = control_checkpoint(name, config, root, provenance) if config["start_from"] else None
-    with claim_run(run_dir, launch_record(name, config, provenance), evaluation_dir(root, name)):
+    with claim_run(root / "runs" / run_id, launch_record(name, config, provenance), evaluation_dir(root, name, config["seed"])):
         checkpoint = finished_checkpoint(out, config["max_steps"])
         if checkpoint is None:
             repair_training(out)
@@ -305,7 +312,7 @@ def run_screen(name: str, config: Dict[str, object], root: Path, provenance: Dic
             print(f"SCREEN {name}: training,", f"from {source}" if source else
                   "resuming the newest checkpoint" if has_checkpoint(out) else "from step 0", flush=True)
             check_owner()
-            train(train_run_id(name), env)
+            train(run_id, env)
             checkpoint = finished_checkpoint(out, config["max_steps"])
             if checkpoint is None:
                 raise SystemExit(f"Training of {name} ended before step {config['max_steps']}; "
@@ -672,7 +679,7 @@ def tiny_train_process(root: str, run_id: str, env: str, hang: str) -> None:
     tiny_train(Path(root), run_id, settings, wrap)
 
 
-def cpu_check(name: str) -> None:
+def cpu_check(name: str, seed: int = SEED) -> None:
     """The real flow, trainer and evaluation on a tiny model, with one cut in training and one in evaluation."""
     import sqlite3
     import types
@@ -713,7 +720,7 @@ def cpu_check(name: str) -> None:
         with patch.multiple(generator_only, CAL_A_SIZE=size, CAL_A_SHA256=generator_only.sha256_file(data)):
             run_eval_generator_only(args, generate_fn=cut_once("evaluate", generate, 3), tokenizer=tokenizer)
 
-    config = tiny_config(screen_config(name))
+    config = tiny_config(screen_config(name, seed))
     size = 662 if name in DIAGNOSTICS else 4  # The cal-A 300 sample is defined on the full file only.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -766,12 +773,13 @@ def cpu_check(name: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--screen", required=True, choices=list(RUNS), help="a screen, or one of the four names above")
+    parser.add_argument("--seed", type=int, default=SEED, help="43 or 44: the control only")
     parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
     parser.add_argument("--cpu-check", action="store_true", help="tiny model in a temporary folder; writes nothing to Drive")
     args = parser.parse_args()
-    config = screen_config(args.screen)
+    config = screen_config(args.screen, args.seed)
     if args.cpu_check:
-        cpu_check(args.screen)
+        cpu_check(args.screen, args.seed)
         return
     ensure_drive(args.drive_root)
     root, provenance = Path(args.drive_root), code_provenance()

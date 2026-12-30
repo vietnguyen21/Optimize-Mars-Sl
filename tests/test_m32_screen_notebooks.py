@@ -20,7 +20,8 @@ FOLDER = t97.NOTEBOOK.parent
 NOTEBOOKS = {"cosine": "M32_THANH_COSINE.ipynb", "rank64": "M32_DUC_RANK64.ipynb", "chat": "M32_HOANG_CHAT.ipynb",
              "epoch2": "M32_DUC_EPOCH2.ipynb", "schema": "M32_VIET_SCHEMA.ipynb", "trace": "M32_TRANG_TRACE.ipynb",
              "len3072": "M32_THU_LEN3072.ipynb"}
-CODE = "CHUA_DIEN"  # COMMIT of the notebooks of phase B2; the Leader writes the commit there and here after qa.
+CONTROLS = {43: "M32_THANH_CONTROL43.ipynb", 44: "M32_TINH_CONTROL44.ipynb"}
+CODE = "CHUA_DIEN"  # COMMIT of the notebooks of phase B2 and of the controls; the Leader writes the commit there and here after qa.
 UNSET = "CHUA_DIEN"
 GB = 2**30
 # The only lines a shared cell may have on top of the T97 notebook.
@@ -34,12 +35,13 @@ EXTRA = {
     "schema": PHASE_B,
     "trace": PHASE_B,
     "len3072": PHASE_B,
+    "control": PHASE_B[:1],
 }
 # One more cell before the run cell: the name it passes and its first line.
 OWN_CELL = {"rank64": ("disk", "# 3. Free space"), "epoch2": ("control", "# 3. The control must be finished")}
 
 
-def shared_cells(name):
+def shared_cells(name, seed=42):
     """Machine, code, run and report cell of the T97 notebook, rewritten for a screen that has no check20."""
     machine, code, check20, control, report = t97.code_cells()
     own, steps = OWN_CELL.get(name), rs.screen_config(name)["max_steps"]
@@ -50,23 +52,26 @@ def shared_cells(name):
               "{end.get('optimizer_steps', FILL)} (tính cả 838 bước của bản đối chứng)")] if name == "epoch2" else []
 
     mode = [("/sprime/generations", "/sprime_rich/generations")] if name == "schema" else []
+    command = [("'--screen', screen]", f"'--seed', '{seed}', '--screen', screen]")] if seed != 42 else []
+    title = f"The control with seed {seed}" if seed != 42 else f"The {name} screen"
+    done = f"bản đối chứng seed {seed}" if seed != 42 else f"lần thử {name}"
     result = [("'cal_a662/sprime'", "'cal_a662/sprime_rich'")] if name == "schema" else []
 
     def rewrite(source, *pairs):
         for old, new in pairs:
             assert source.count(old) == 1, f"the T97 notebook no longer holds once: {old}"
             source = source.replace(old, new)
-        return source.replace("-m32-control-seed42", f"-m32-{name}-seed42")
+        return source.replace("-m32-control-seed42", f"-m32-{name}-seed42").replace("-seed42", f"-seed{seed}")
     assert control.startswith("# 4. ") and "need('check20')\nrun('control', 838, 'SCREEN_DONE control')\n" in control
     helpers, call = check20.split("run('check20', ")
     assert len(call.splitlines()) == 2, "the T97 notebook does more than run check20 and print"
     return [
         rewrite(machine, ("m3-m32-check20-seed42, rồi ", "")),
         code,
-        rewrite(helpers, ("# 3. The 20-step check", f"# {3 + more}. The {name} screen: training, then cal-A 662"),
-                ("log thiếu bước cần so, hoặc Drive", "Drive"), *progress, *mode,
+        rewrite(helpers, ("# 3. The 20-step check", f"# {3 + more}. {title}: training, then cal-A 662"),
+                ("log thiếu bước cần so, hoặc Drive", "Drive"), *progress, *mode, *command,
                 *([("need('code')", f"need('{own[0]}')")] if own else []))
-        + f"run('{name}', {steps}, 'SCREEN_DONE {name}')\nprint('\\nĐã train và chấm xong lần thử {name}. Chờ ô cuối.')",
+        + f"run('{name}', {steps}, 'SCREEN_DONE {name}')\nprint('\\nĐã train và chấm xong {done}. Chờ ô cuối.')",
         rewrite(report, ("# 5. ", f"# {4 + more}. "), ("need('control')", f"need('{name}')"), *total, *result),
     ]
 
@@ -74,10 +79,11 @@ def shared_cells(name):
 class ScreenNotebookChecks:
     """Every test of this class runs once per notebook."""
     ready = "20 bước đạt"  # The news the member waits for.
-    pinned, private = t97.COMMIT, "|token"
+    pinned, private = t97.COMMIT, "|token|m32-control"
 
     def setUp(self):
-        self.notebook = FOLDER / NOTEBOOKS[self.screen]
+        self.notebook = FOLDER / (NOTEBOOKS[self.screen] if self.seed == 42 else CONTROLS[self.seed])
+        self.command = f"--screen {self.screen}" if self.seed == 42 else f"--seed {self.seed} --screen {self.screen}"
         self.plan = {self.screen: [f"SCREEN_DONE {self.screen} results", 0]}
         self.cell_count = 4 + (self.screen in OWN_CELL)
         self.auth = types.SimpleNamespace(authenticate_user=lambda: None)
@@ -109,8 +115,8 @@ class ScreenNotebookChecks:
             self.assertEqual((cell["cell_type"], cell["outputs"], cell["execution_count"]), ("code", [], None))
         self.assertEqual(re.findall(r"\b[0-9a-f]{40}\b", raw), [self.pinned] if self.pinned != UNSET else [])
         self.assertEqual(re.findall(r"^COMMIT = '(\w+)'", t97.code_cells(self.notebook)[0], re.M), [self.pinned])
-        self.assertNotRegex(raw.lower(), r"bird.?dev|test\.jsonl|[\w.]+@[\w.]+|hf_|m32-check20|m32-control" + self.private)
-        self.assertEqual(set(re.findall(r"m32-([a-z0-9]+)-seed42", raw)), {self.screen})
+        self.assertNotRegex(raw.lower(), r"bird.?dev|test\.jsonl|[\w.]+@[\w.]+|hf_|m32-check20" + self.private)
+        self.assertEqual(set(re.findall(r"m32-([a-z0-9]+-seed\d+)", raw)), {f"{self.screen}-seed{self.seed}"})
         text = "".join(notebook["cells"][0]["source"])
         for part in ("20 phút", "2026.07", "T4", "DỪNG", "HOÀN TẤT", self.ready,
                      "Exception ignored in atexit callback", "watch_fd_thread", "STAGE_SFT_DONE"):
@@ -121,7 +127,7 @@ class ScreenNotebookChecks:
         t97_commit_line = f"COMMIT = '{t97.COMMIT}'"  # test_file checks the commit itself.
         if self.screen in OWN_CELL:
             self.assertTrue(cells.pop(2).startswith(OWN_CELL[self.screen][1]))
-        for cell, shared in zip(cells, shared_cells(self.screen), strict=True):
+        for cell, shared in zip(cells, shared_cells(self.screen, self.seed), strict=True):
             kept = []
             for line in cell.split("\n"):
                 if extra and line.strip().startswith(extra[0]):
@@ -137,17 +143,17 @@ class ScreenNotebookChecks:
                 passed, output = self.run_all(**wrong)
                 self.assertEqual((passed, self.drive.mounted, self.repo.exists(), self.calls()), (0, 0, False, []))
                 self.assertStopped(output, "2026.07|T4")
-                self.assertTrue(output.startswith(f"Run id   : m3-m32-{self.screen}-seed42 "
-                                                  f"(chấm: m5-eval-m32-{self.screen}-seed42)\n"), output)
+                self.assertTrue(output.startswith(f"Run id   : m3-m32-{self.screen}-seed{self.seed} "
+                                                  f"(chấm: m5-eval-m32-{self.screen}-seed{self.seed})\n"), output)
 
     def test_order_and_report_on_success(self):
         self.write_results()
         passed, output = self.run_all()
         self.assertEqual(passed, self.cell_count, output)
-        self.assertEqual((self.calls(), self.drive.flushed), ([f"--screen {self.screen}"], 1))
+        self.assertEqual((self.calls(), self.drive.flushed), ([self.command], 1))
         marks = [output.index(mark) for mark in ("Run id   :", "SCREEN_DONE", "Người chạy:", "HOÀN TẤT")]
         self.assertEqual(marks, sorted(marks))
-        for line in (f"Run id: m3-m32-{self.screen}-seed42 (chấm: m5-eval-m32-{self.screen}-seed42)",
+        for line in (f"Run id: m3-m32-{self.screen}-seed{self.seed} (chấm: m5-eval-m32-{self.screen}-seed{self.seed})",
                      "Runtime và GPU: R-meta, Python P-meta, torch T-meta, G-meta", "Commit: " + "c" * 40,
                      "Số câu train dùng / bỏ: 6690 / 949", "Số bước đã train: 837", "Kết quả cal-A 662: 300 câu đúng / 662",
                      "Bộ nhớ GPU cao nhất: train 5.00 GiB, chấm 3.00 GiB"):
@@ -160,7 +166,7 @@ class ScreenNotebookChecks:
         with patch.multiple(rs, claim_run=lambda *a: contextlib.nullcontext(), finished_checkpoint=lambda *a: Path("c"),
                             control_checkpoint=lambda *a: Path("c"),
                             evaluate_checkpoint=lambda *a: Path("results")), contextlib.redirect_stdout(out):
-            rs.run_screen(self.screen, rs.screen_config(self.screen), self.work, dict(commit="c", code_hash="h"), None, None)
+            rs.run_screen(self.screen, rs.screen_config(self.screen, self.seed), self.work, dict(commit="c", code_hash="h"), None, None)
         self.write_results()
         self.assertEqual(self.run_all({self.screen: [out.getvalue(), 0]})[0], self.cell_count)
 
@@ -168,9 +174,9 @@ class ScreenNotebookChecks:
         self.write_results()
         lost = "src.training.run_owner.OwnershipLost: STOPPED: a newer launch now runs x."
         refused = "REFUSED: another session is running x (last heartbeat 4 min ago). If it was cut, wait 17 minutes and run"
-        for answer, pattern in ((["Traceback", 1], f"m3-m32-{self.screen}-seed42 .*gửi Leader"),
+        for answer, pattern in ((["Traceback", 1], f"m3-m32-{self.screen}-seed{self.seed} .*gửi Leader"),
                                 (["nothing", 0], "gửi Leader"), ([f"SCREEN_DONE {self.screen}", 1], "gửi Leader"),
-                                (["SCREEN_DONE control results", 0], "gửi Leader"),
+                                (["SCREEN_DONE other results", 0], "gửi Leader"),
                                 ([refused, 1], "chờ 17 phút, rồi Run all lại"), ([lost, 1], "chờ 20 phút, rồi Run all lại"),
                                 ([str(rs.drive_unreadable(Path("c"), OSError(5, "x"))), 1], "vì Drive không đọc được")):
             with self.subTest(answer):
@@ -179,7 +185,7 @@ class ScreenNotebookChecks:
                 self.assertStopped(output, pattern)
                 self.assertNotIn("Người chạy", output)
         self.assertEqual(self.run_all()[0], self.cell_count)
-        self.assertEqual(self.calls(), [f"--screen {self.screen}"] * 8)
+        self.assertEqual(self.calls(), [self.command] * 8)
 
     def test_a_cell_started_by_hand_cannot_skip_a_failed_one(self):
         self.assertEqual(self.run_all(gpu="")[0], 0)
@@ -266,9 +272,9 @@ class Rank64Tests(ScreenNotebookChecks, t97.NotebookHarness):
             self.assertStopped(output, "báo Leader, không đổi rank")
 
 
-class PhaseBChecks(ScreenNotebookChecks):
-    """The notebooks of T98 phase B2: an open commit, an out-of-memory error that can be resumed, answers at the cap."""
-    ready, pinned, private = "một điểm", CODE, "|secret|access"
+class OpenCommitChecks(ScreenNotebookChecks):
+    """A notebook whose commit the Leader fills in."""
+    ready, pinned, private = "một điểm", CODE, "|secret|access|m32-control"
 
     def run_all(self, *args, unset=False, **kwargs):
         with patch.object(t97, "COMMIT", CODE), patch.object(self, "commit", UNSET if unset else self.commit):
@@ -282,6 +288,10 @@ class PhaseBChecks(ScreenNotebookChecks):
         passed, output = self.run_all(unset=True)
         self.assertEqual((passed, self.drive.mounted, self.repo.exists(), self.calls()), (0, 0, False, []))
         self.assertStopped(output, "chưa điền COMMIT")
+
+
+class PhaseBChecks(OpenCommitChecks):
+    """The notebooks of T98 phase B2: an out-of-memory error that can be resumed, answers at the cap."""
 
     def test_out_of_memory_stops_and_run_all_goes_on(self):
         self.write_results()
@@ -322,6 +332,36 @@ class TraceTests(PhaseBChecks, t97.NotebookHarness):
 
 class Len3072Tests(PhaseBChecks, t97.NotebookHarness):
     screen = "len3072"
+
+
+class ControlSeedChecks(OpenCommitChecks):
+    """The notebooks of T97-S: the control of the T97 notebook with another seed, without the 20-step check."""
+    screen, private = "control", "|token|secret|access"
+
+    def test_progress_reads_the_folder_of_the_seed(self):
+        self.write_results()
+        self.run_all()
+        ticks, out = iter([False, True]), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.namespace["watch"]("control", 838, types.SimpleNamespace(wait=lambda seconds: next(ticks)))
+        self.assertIn("train: bước 2/838", out.getvalue())
+        self.assertIn(f"seed {self.seed}", "".join(t97.cells(self.notebook)[0]["source"]))
+
+    def test_the_command_is_accepted_by_the_real_parser(self):
+        self.write_results()
+        self.run_all()
+        with patch.object(sys, "argv", ["run_screen.py", *self.calls()[0].split(), "--cpu-check"]), \
+                patch.object(rs, "cpu_check") as check:
+            rs.main()
+        check.assert_called_once_with("control", self.seed)
+
+
+class Control43Tests(ControlSeedChecks, t97.NotebookHarness):
+    seed = 43
+
+
+class Control44Tests(ControlSeedChecks, t97.NotebookHarness):
+    seed = 44
 
 
 class Epoch2Tests(ScreenNotebookChecks, t97.NotebookHarness):
