@@ -101,8 +101,22 @@ RECIPE = Path(__file__).with_name("final_recipe.json")
 CPU_RECIPE = dict(state="frozen", factors=["cosine", "chat"], sha256="cpu-check")  # Tests the flow; chooses nothing.
 
 
+def unique_keys(pairs: List[tuple]) -> Dict[str, object]:
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("a key is repeated")  # json would keep the last one silently.
+    return dict(pairs)
+
+
 def read_recipe() -> Dict[str, object]:
-    return dict(json.loads(RECIPE.read_text(encoding="utf-8")), sha256=digest(RECIPE))
+    try:
+        recipe = json.loads(RECIPE.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+        if not isinstance(recipe, dict) or set(recipe) != {"state", "factors"}:
+            raise ValueError("it must be an object with the keys state and factors only")
+        if not isinstance(recipe["factors"], list) or not all(isinstance(factor, str) for factor in recipe["factors"]):
+            raise ValueError("factors must be a list of names")
+        return dict(recipe, sha256=digest(RECIPE))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Refusing the final recipe: {RECIPE.name} is not valid ({exc}). Nothing was written or trained.") from exc
 
 
 def final_config(name: str, seed: int, recipe: Dict[str, object]) -> Dict[str, object]:

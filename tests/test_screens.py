@@ -351,6 +351,37 @@ class TestFinalRecipe(unittest.TestCase):
                     self.main("--screen", name, "--seed", str(seed), "--drive-root", str(drive))  # Any of the three would fail.
             self.assertEqual(list(drive.iterdir()), [])
 
+    def assertFileRefused(self, text, message):
+        """Every run stops at this recipe file with one line, before the first call that needs Drive."""
+        recipe = self.recipe("")
+        recipe.write_bytes(text.encode("utf-8") if isinstance(text, str) else text)
+        for name, seed in self.RUNS:
+            with self.subTest(text, name=name, seed=seed), patch.multiple(rs, RECIPE=recipe, ensure_drive=None), \
+                    self.assertRaisesRegex(SystemExit, f"^Refusing .*{message}.*Nothing was written or trained"):
+                self.main("--screen", name, "--seed", str(seed))
+
+    def test_only_the_exact_state_frozen_unlocks(self):
+        for state in ('"locked"', '"Frozen"', '"FROZEN"', '"frozen "', '""', "true", "1", "null", '["frozen"]'):
+            self.assertFileRefused(f'{{"state": {state}, "factors": ["cosine", "chat"]}}', "not frozen")
+
+    def test_a_recipe_file_of_another_form_is_refused(self):
+        for text in ("[]", "null", '"frozen"', "{}", '{"state": "frozen"}', '{"factors": ["cosine"]}',
+                     '{"state": "frozen", "factors": ["cosine"], "lora_rank": 64}',
+                     '{"state": "frozen", "factors": ["cosine"], "sha256": "x"}'):
+            self.assertFileRefused(text, "the keys state and factors only")
+        for factors in ('{"cosine": 1, "chat": false}', "null", '"cosine"', "1", '["cosine", 1]', '["cosine", null]', '[["cosine"]]'):
+            self.assertFileRefused(f'{{"state": "frozen", "factors": {factors}}}', "factors must be a list of names")
+        for text in ('{"state": "locked", "state": "frozen", "factors": ["cosine"]}',
+                     '{"state": "frozen", "factors": ["cosine"], "factors": ["chat"]}'):
+            self.assertFileRefused(text, "a key is repeated")
+        for text in ("", "{", '{"state": "frozen", "factors": ["cosine"]', b'{"state": "frozen\xff"}'):
+            self.assertFileRefused(text, "is not valid")
+
+    def test_a_missing_recipe_file_is_refused(self):
+        with patch.multiple(rs, RECIPE=self.recipe("").with_name("none.json"), ensure_drive=None), \
+                self.assertRaisesRegex(SystemExit, "^Refusing the final recipe: none.json is not valid"):
+            self.main("--screen", "final-jepa")
+
     def test_a_frozen_recipe_reaches_the_runner(self):
         recipe, seen = self.recipe('{"state": "frozen", "factors": ["chat"]}'), []
         with patch.multiple(rs, RECIPE=recipe, ensure_drive=lambda root: None, check_inputs=lambda *a: None,
