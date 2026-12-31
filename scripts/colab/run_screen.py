@@ -16,16 +16,22 @@ Four more names are not screens:
   mem3072      memory check for the two 3,072-token screens on a T4: 3 steps of the control recipe on the 24 longest rows
                that fit, then one answer to the longest prompt that fits; no score
 
+final-jepa and final-nojepa train the final recipe with and without the JEPA loss, seeds 42, 43 and 44. Its factors are
+named in final_recipe.json; both names refuse to run until the state in that file is "frozen".
+Outputs: <drive-root>/runs/m3-final-<jepa|nojepa>-seed<seed>/ and runs/m5-eval-final-<jepa|nojepa>-seed<seed>/.
+
 Example:
   python scripts/colab/run_screen.py --screen check20
   python scripts/colab/run_screen.py --screen control
   python scripts/colab/run_screen.py --screen control --seed 43
+  python scripts/colab/run_screen.py --screen final-jepa --seed 43
   python scripts/colab/run_screen.py --screen cosine --cpu-check   # same flow, tiny random model, no Drive or GPU
 """
 
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -41,7 +47,7 @@ if str(REPO) not in sys.path:
 
 from scripts.colab.run_stage import (DEFAULT_DRIVE_ROOT, DEFAULT_GENERATOR, LOCAL_DB_DIR,  # noqa: E402
                                      code_provenance, ensure_drive, has_checkpoint)
-from src.training.checkpoint_sync import verify  # noqa: E402
+from src.training.checkpoint_sync import digest, verify  # noqa: E402
 from src.training.run_owner import check_owner, owned  # noqa: E402
 
 # The B4 recipe. The peak learning rate (2e-4), batch size 1 and LoRA alpha (2 x rank) are trainer defaults.
@@ -87,9 +93,52 @@ MEM3072 = dict(max_length=3072, max_prompt_length=3072, max_steps=3, save_steps=
 RUNS = {**FACTORS, **DIAGNOSTICS, "check20": CHECK20, "mem3072": MEM3072}
 SEED = CONTROL["seed"]
 CONTROL_SEEDS = (SEED, 43, 44)  # T97-S: the control is repeated, no screen is.
+# The final recipe (T100): its two arms differ in this value only.
+FINAL = {"final-jepa": CONTROL["lambda_jepa"], "final-nojepa": 0}
+FINAL_FACTORS = ("cosine", "epoch2", "schema", "trace", "len3072", "chat")
+OWN_DATA = {"schema", "trace", "len3072"}  # Each has its own training rows; no file holds two of them.
+RECIPE = Path(__file__).with_name("final_recipe.json")
+CPU_RECIPE = dict(state="frozen", factors=["cosine", "chat"], sha256="cpu-check")  # Tests the flow; chooses nothing.
 
 
-def screen_config(name: str, seed: int = SEED) -> Dict[str, object]:
+def read_recipe() -> Dict[str, object]:
+    return dict(json.loads(RECIPE.read_text(encoding="utf-8")), sha256=digest(RECIPE))
+
+
+def final_config(name: str, seed: int, recipe: Dict[str, object]) -> Dict[str, object]:
+    """The control with every factor of the frozen recipe. The step counts follow from the rows and the M34 rule."""
+    if seed not in CONTROL_SEEDS:
+        raise SystemExit(f"Refusing {name} with seed {seed}: the final recipe runs with seeds {CONTROL_SEEDS}.")
+    factors = recipe["factors"]
+    if recipe["state"] != "frozen":
+        raise SystemExit(f"Refusing {name}: the final recipe is {recipe['state']}, not frozen. Nothing was written or "
+                         f"trained. The factors are fixed in {RECIPE.name} after the meeting.")
+    refused = [factor for factor in factors if factor not in FINAL_FACTORS]
+    if refused or not factors or len(set(factors)) != len(factors):
+        raise SystemExit(f"Refusing {name}: {factors} must be one or more different names of {FINAL_FACTORS}.")
+    if len(OWN_DATA & set(factors)) > 1:
+        raise SystemExit(f"Refusing {name}: a joint data file for {sorted(OWN_DATA & set(factors))} is missing.")
+    if "epoch2" in factors and "cosine" not in factors:
+        raise SystemExit(f"Refusing {name}: epoch2 without cosine has no rule for one fresh run.")
+    changes: Dict[str, object] = {}
+    for factor in factors:
+        for key, value in FACTORS[factor].items():
+            if key in ("start_from", "max_steps", "warmup_steps"):
+                continue  # Set below for the combination.
+            if changes.setdefault(key, value) != value:
+                raise SystemExit(f"Refusing {name}: two factors of {factors} set {key} to different values.")
+    config = {**CONTROL, **changes, "seed": seed, "lambda_jepa": FINAL[name],
+              "factors": factors, "recipe_sha256": recipe["sha256"]}
+    # M34: epoch2 with cosine is one fresh run of two epochs; one decay to the last step, warm-up 5 % of the steps.
+    config["max_steps"] = math.ceil(config["expected_rows"] / config["accumulation"]) * (2 if "epoch2" in factors else 1)
+    if "cosine" in factors:
+        config["warmup_steps"] = round(0.05 * config["max_steps"])
+    return config
+
+
+def screen_config(name: str, seed: int = SEED, recipe: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+    if name in FINAL:
+        return final_config(name, seed, recipe or read_recipe())
     if seed != SEED and (name != "control" or seed not in CONTROL_SEEDS):
         raise SystemExit(f"Refusing {name} with seed {seed}: only the control runs with seeds {CONTROL_SEEDS}, "
                          f"everything else with {SEED}.")
@@ -99,12 +148,16 @@ def screen_config(name: str, seed: int = SEED) -> Dict[str, object]:
     return config
 
 
+def run_name(name: str, seed: object) -> str:
+    return f"{name if name in FINAL else f'm32-{name}'}-seed{seed}"
+
+
 def train_run_id(name: str, seed: object = SEED) -> str:
-    return f"m3-m32-{name}-seed{seed}"
+    return f"m3-{run_name(name, seed)}"
 
 
 def evaluation_dir(root: Path, name: str, seed: object = SEED) -> Path:
-    return root / "runs" / f"m5-eval-m32-{name}-seed{seed}"
+    return root / "runs" / f"m5-eval-{run_name(name, seed)}"
 
 
 def training_dir(root: Path, name: str, seed: object = SEED) -> Path:
@@ -571,7 +624,6 @@ def run_mem3072(config: Dict[str, object], root: Path, provenance: Dict[str, obj
 
 def check_inputs(config: Dict[str, object], root: Path) -> None:
     import torch
-    from src.training.checkpoint_sync import digest
     if torch.__version__ != config["torch"] or not torch.cuda.is_available():
         raise SystemExit(f"Wrong runtime: torch {torch.__version__}, CUDA {torch.cuda.is_available()}; "
                          f"need torch {config['torch']} on a GPU (Colab runtime 2026.07).")
@@ -690,7 +742,7 @@ def cpu_check(name: str, seed: int = SEED) -> None:
         sys.modules["resource"] = types.ModuleType("resource")
     from scripts.eval_generator_only import parse_args, run_eval_generator_only
     from src.evaluation import generator_only
-    cuts = {"train", "evaluate"} if name in FACTORS else {"evaluate"} if name in DIAGNOSTICS else set()
+    cuts = {"train", "evaluate"} if name in FACTORS or name in FINAL else {"evaluate"} if name in DIAGNOSTICS else set()
 
     def cut_once(part: str, call: Callable, at: int) -> Callable:
         calls = []
@@ -720,7 +772,7 @@ def cpu_check(name: str, seed: int = SEED) -> None:
         with patch.multiple(generator_only, CAL_A_SIZE=size, CAL_A_SHA256=generator_only.sha256_file(data)):
             run_eval_generator_only(args, generate_fn=cut_once("evaluate", generate, 3), tokenizer=tokenizer)
 
-    config = tiny_config(screen_config(name, seed))
+    config = tiny_config(screen_config(name, seed, CPU_RECIPE))
     size = 662 if name in DIAGNOSTICS else 4  # The cal-A 300 sample is defined on the full file only.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -772,12 +824,12 @@ def cpu_check(name: str, seed: int = SEED) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--screen", required=True, choices=list(RUNS), help="a screen, or one of the four names above")
-    parser.add_argument("--seed", type=int, default=SEED, help="43 or 44: the control only")
+    parser.add_argument("--screen", required=True, choices=[*RUNS, *FINAL], help="a screen, or one of the names above")
+    parser.add_argument("--seed", type=int, default=SEED, help="43 or 44: the control and the final recipe only")
     parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
     parser.add_argument("--cpu-check", action="store_true", help="tiny model in a temporary folder; writes nothing to Drive")
     args = parser.parse_args()
-    config = screen_config(args.screen, args.seed)
+    config = screen_config(args.screen, args.seed, CPU_RECIPE if args.cpu_check else None)
     if args.cpu_check:
         cpu_check(args.screen, args.seed)
         return

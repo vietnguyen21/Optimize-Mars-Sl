@@ -294,6 +294,160 @@ class TestFrozenTable(unittest.TestCase):
         self.assertEqual(rs.training_env(rs.screen_config("chat"), Path("/d"))["PROMPT_FORMAT"], "v2chat")
 
 
+class TestFinalRecipe(unittest.TestCase):
+    """T104: one combined recipe with and without the JEPA loss."""
+    RUNS = [(name, seed) for name in ("final-jepa", "final-nojepa") for seed in (42, 43, 44)]
+
+    def config(self, *factors, name="final-jepa", seed=42, state="frozen"):
+        return rs.screen_config(name, seed, dict(state=state, factors=list(factors), sha256="r"))
+
+    def main(self, *args):
+        with patch.object(sys, "argv", ["run_screen.py", *args]), contextlib.redirect_stderr(io.StringIO()):
+            rs.main()
+
+    def recipe(self, text):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name, "recipe.json")
+        path.write_text(text)
+        return path
+
+    def test_runs_that_existed_before_are_unchanged(self):
+        # Configuration, run id, folders, launch record, Notebook 02 variables and evaluation arguments, recorded on 9f7d584.
+        recorded = {
+            "control 42": "47c6f805e047e613", "control 43": "6185e73120e9c66d", "control 44": "5c2dad6a51d5f66e",
+            "cosine 42": "47ac03e698c4e308", "epoch2 42": "ef504b955da4db63", "rank64 42": "c4b6b40c774037c4",
+            "schema 42": "b584c9e7d102bbd7", "trace 42": "4d5a814c63c92570", "len3072 42": "237b01c7768de43e",
+            "chat 42": "89d67052e08459c6", "fp16 42": "e5890a83ef67dbb4", "gold_tables 42": "3f93b617e5f4e8fa",
+            "check20 42": "dea46d1a9d67d098", "mem3072 42": "98a00e01983f4da4"}
+        self.assertEqual({key.split()[0] for key in recorded}, set(rs.RUNS) - {"longcot"})
+        root, found = PurePosixPath("/d"), {}
+        for key in recorded:
+            name, seed = key.split()[0], int(key.split()[1])
+            config = rs.screen_config(name, seed)
+            record = [config, rs.train_run_id(name, seed), str(rs.training_dir(root, name, seed)), str(rs.results_dir(name, config, root)),
+                      rs.launch_record(name, config, dict(commit="c", code_hash="h")), rs.training_env(config, root),
+                      rs.evaluation_args(name, config, root, root / "c")]
+            found[key] = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()[:16]
+        self.assertEqual(found, recorded)
+
+    def test_the_file_in_the_repo_is_locked_and_empty_or_a_valid_recipe(self):
+        recipe = rs.read_recipe()
+        self.assertEqual(recipe["sha256"], hashlib.sha256(rs.RECIPE.read_bytes()).hexdigest())
+        if recipe["state"] == "locked":
+            self.assertEqual(recipe["factors"], [])
+        else:
+            for name, seed in self.RUNS:
+                self.assertEqual(rs.screen_config(name, seed)["factors"], recipe["factors"])
+
+    def test_a_locked_recipe_stops_every_run_before_drive(self):
+        for text in ('{"state": "locked", "factors": []}', '{"state": "locked", "factors": ["cosine"]}'):
+            recipe = self.recipe(text)
+            drive = recipe.parent / "drive"
+            drive.mkdir()
+            for name, seed in self.RUNS:
+                with patch.object(rs, "RECIPE", recipe), patch.multiple(rs, ensure_drive=None, check_inputs=None, run_screen=None), \
+                        self.assertRaisesRegex(SystemExit, f"Refusing {name}: the final recipe is locked.*Nothing was written"):
+                    self.main("--screen", name, "--seed", str(seed), "--drive-root", str(drive))  # Any of the three would fail.
+            self.assertEqual(list(drive.iterdir()), [])
+
+    def test_a_frozen_recipe_reaches_the_runner(self):
+        recipe, seen = self.recipe('{"state": "frozen", "factors": ["chat"]}'), []
+        with patch.multiple(rs, RECIPE=recipe, ensure_drive=lambda root: None, check_inputs=lambda *a: None,
+                            code_provenance=lambda: dict(dirty=False), run_screen=lambda name, config, *a: seen.append((name, config))):
+            for name, seed in self.RUNS:
+                self.main("--screen", name, "--seed", str(seed))
+        self.assertEqual([(name, config["seed"]) for name, config in seen], self.RUNS)
+        for _, config in seen:
+            self.assertEqual((config["factors"], config["recipe_sha256"]), (["chat"], hashlib.sha256(recipe.read_bytes()).hexdigest()))
+
+    def test_refused_factor_lists(self):
+        for factors, message in (
+                ((), "one or more different names"), (("cosine", "cosine"), "one or more different names"),
+                *(((name, "cosine"), "one or more different names") for name in ("control", "rank64", "longcot", "fp16", "gold_tables", "check20", "mem3072", "other")),
+                (("schema", "trace"), "joint data file for .*'schema', 'trace'.* is missing"),
+                (("len3072", "schema", "cosine"), "joint data file for .*'len3072', 'schema'.* is missing"),
+                (("len3072", "trace"), "joint data file for .*'len3072', 'trace'.* is missing"),  # sft_trace.jsonl has 6,697 rows.
+                (("epoch2",), "epoch2 without cosine"), (("chat", "epoch2"), "epoch2 without cosine")):
+            for name in rs.FINAL:
+                with self.subTest(factors), self.assertRaisesRegex(SystemExit, message):
+                    self.config(*factors, name=name)
+        with patch.dict(rs.FACTORS, chat=dict(prompt_format="v2chat", max_new_tokens=300)), \
+                self.assertRaisesRegex(SystemExit, "set max_new_tokens to different values"):
+            self.config("trace", "chat")
+        for seed in (0, 41, 45):
+            with self.assertRaisesRegex(SystemExit, f"Refusing final-jepa with seed {seed}"):
+                self.config("cosine", seed=seed)
+
+    def test_every_factor_keeps_its_values(self):
+        steps = {"start_from", "max_steps", "warmup_steps"}
+        for name in rs.FINAL_FACTORS:
+            config = self.config(name, *["cosine"] * (name == "epoch2"))
+            own = {k: v for k, v in rs.FACTORS[name].items() if k not in steps}
+            self.assertEqual({k: config[k] for k in own}, own)
+            if name != "epoch2":  # Alone, a factor gives the configuration of its screen.
+                self.assertEqual({k: v for k, v in config.items() if k not in ("factors", "recipe_sha256")}, rs.screen_config(name))
+
+    def test_steps_and_schedule_of_the_combination(self):
+        # Rows 6,697 give 838 steps per epoch, 7,176 give 897; warm-up is 5 % of all steps.
+        for factors, expected in ((("cosine",), (838, "cosine", 42)), (("cosine", "epoch2"), (1676, "cosine", 84)),
+                                  (("cosine", "len3072"), (897, "cosine", 45)), (("epoch2", "len3072", "cosine"), (1794, "cosine", 90)),
+                                  (("schema", "cosine", "epoch2"), (1676, "cosine", 84)), (("chat", "len3072"), (897, "constant", 0))):
+            config = self.config(*factors)
+            self.assertEqual((config["max_steps"], config["lr_schedule"], config["warmup_steps"]), expected, factors)
+            self.assertIsNone(config["start_from"])
+            epochs = 2 if "epoch2" in factors else 1
+            self.assertEqual(epochs * steps_per_epoch(config["expected_rows"], 1, config["accumulation"]), config["max_steps"])
+
+    def test_the_arms_differ_only_in_lambda_and_run_ids(self):
+        root = Path("/d")
+        for seed in (42, 43, 44):
+            records = []
+            for arm in ("jepa", "nojepa"):
+                name = f"final-{arm}"
+                config = self.config("cosine", "chat", name=name, seed=seed)
+                self.assertEqual(rs.train_run_id(name, seed), f"m3-final-{arm}-seed{seed}")
+                self.assertEqual(rs.results_dir(name, config, root), root / "runs" / f"m5-eval-final-{arm}-seed{seed}" / "cal_a662" / "sprime")
+                args = rs.evaluation_args(name, config, root, Path("/d/c"))
+                records.append((config, rs.training_env(config, root), dict(zip(args[::2], args[1::2]))))
+            changed = [{k: (a[k], b[k]) for k in a.keys() | b.keys() if a[k] != b[k]} for a, b in zip(*records)]
+            self.assertEqual(changed[:2], [dict(lambda_jepa=(0.1, 0)), dict(LAMBDA_JEPA=("0.1", "0"))])
+            self.assertEqual(set(changed[2]), {"--run-dir"})
+        kwargs = notebook02_kwargs(build_env("sft", "/d", "r", parse_overrides([f"{k}={v}" for k, v in records[1][1].items()]), False, base={}))
+        self.assertEqual(kwargs, dict(B4_KWARGS, seed=44, lambda_jepa=0.0, lr_schedule="cosine", warmup_steps=42))
+
+    def test_a_cut_run_resumes_and_another_recipe_is_refused(self):
+        root = self.recipe("").parent
+        out, seen = rs.training_dir(root, "final-nojepa", 43), []
+        config = self.config("cosine", name="final-nojepa", seed=43)
+
+        def run(config, train=None, evaluate=None):
+            with contextlib.redirect_stdout(io.StringIO()):
+                return rs.run_screen("final-nojepa", config, root, dict(commit="c", code_hash="h"), train, evaluate)
+
+        def cut(run_id, env):
+            seen.append((run_id, env.get("RESUME_FROM_CHECKPOINT")))
+            save_valid_checkpoint(out, 100)
+            (save_valid_checkpoint(out, 200) / "COMPLETE").unlink()  # Damaged by the cut.
+            raise RuntimeError("cut")
+
+        def rest(run_id, env):
+            seen.append((run_id, sorted(p.name for p in out.glob("checkpoint-*"))))
+            save_valid_checkpoint(out, 838)
+            (out / "metrics.jsonl").write_text(json.dumps(dict(event="finished", optimizer_steps=838)) + "\n")
+        with self.assertRaisesRegex(RuntimeError, "cut"):
+            run(config, cut)
+        results = run(config, rest, lambda args: write_results(Path(args[1], "cal_a662", "sprime")))
+        self.assertEqual(run(config), results)  # Finished: nothing runs again.
+        self.assertEqual(seen, [("m3-final-nojepa-seed43", None), ("m3-final-nojepa-seed43", ["checkpoint-100"])])
+        self.assertEqual({p.name for p in (root / "runs").iterdir()}, {"m3-final-nojepa-seed43", "m5-eval-final-nojepa-seed43"})
+        saved = json.loads((root / "runs" / "m3-final-nojepa-seed43" / "screen.json").read_text())
+        self.assertEqual((saved["config"]["factors"], saved["config"]["recipe_sha256"]), (["cosine"], "r"))
+        for other in (dict(config, recipe_sha256="other"), dict(config, factors=["chat"])):
+            with self.assertRaisesRegex(SystemExit, "another config"):
+                run(other)
+
+
 class TestRunScreen(unittest.TestCase):
     PROVENANCE = dict(commit="c1", code_hash="h1")
 
@@ -835,6 +989,7 @@ class TestRunScreen(unittest.TestCase):
         except ImportError:
             self.skipTest("Transformers required")
         for name, last, cuts in (("control --seed 43", 4, 2), ("epoch2", 8, 2), ("schema", 4, 2), ("trace", 4, 2), ("len3072", 4, 2), ("gold_tables", 4, 1), ("check20", None, 0),
+                                 ("final-jepa --seed 43", 4, 2), ("final-nojepa --seed 44", 4, 2),
                                  ("mem3072", None, 0)):
             result = subprocess.run([sys.executable, str(REPO / "scripts" / "colab" / "run_screen.py"), "--screen", *name.split(),
                                      "--cpu-check"], capture_output=True, text=True, encoding="utf-8", cwd=REPO,
@@ -1052,6 +1207,28 @@ class TestTrainer(unittest.TestCase):
         random.Random(42 + 1).shuffle(expected)
         self.assertEqual(orders, [expected])
         torch.testing.assert_close(second, self.train("whole", max_steps=6)[0], rtol=0, atol=0)
+
+    def test_a_fresh_run_of_two_epochs_shuffles_again(self):
+        # The final recipe of epoch2 with cosine, in both arms: three updates per epoch, one decay over all six.
+        for arm, weight in (("jepa", 0.5), ("nojepa", 0)):
+            orders = []
+
+            class Recorder(random.Random):
+                def shuffle(self, x):
+                    super().shuffle(x)
+                    orders.append(list(x))
+            with patch.object(trainer.random, "Random", Recorder):
+                _, result = self.train(arm, max_steps=6, lr_schedule="cosine", warmup_steps=1, lambda_jepa=weight)
+            expected = [list(range(5)), list(range(5))]
+            for epoch, order in enumerate(expected):
+                random.Random(42 + epoch).shuffle(order)
+            self.assertEqual(orders, expected)
+            self.assertNotEqual(*orders)
+            steps = [r for r in self.log(arm) if "optimizer_updated" in r]
+            self.assertEqual([(r["step"], r["epoch"]) for r in steps], [(1, 0), (2, 0), (3, 0), (4, 1), (5, 1), (6, 1)])
+            self.assertEqual([round(r["learning_rate"], 12) for r in steps],
+                             [round(0.01 * cosine_warmup_factor(i, 1, 6), 12) for i in range(6)])
+            self.assertEqual(self.state(result)["extra"]["predictor"] is None, arm == "nojepa")
 
     def test_training_stops_before_it_writes_into_a_lost_run(self):
         real, calls, lost = trainer._optimizer_update, [], {}
