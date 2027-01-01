@@ -966,7 +966,7 @@ def main() -> None:
     config = screen_config(args.screen, args.seed, CPU_RECIPE if args.cpu_check else None)
     inputs = split_config(args.screen, config, args.split) if args.split else config
     if args.cpu_check:
-        cpu_check(args.screen, args.seed, args.split)
+        cpu_check(args.screen, args.seed, *([args.split] if args.split else []))
         return
     ensure_drive(args.drive_root)
     root, provenance = Path(args.drive_root), code_provenance()

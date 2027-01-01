@@ -1,6 +1,7 @@
 """T109: evaluation of a finished run of the final recipe on cal-B and BIRD-dev."""
 import contextlib
 import hashlib
+import importlib
 import io
 import itertools
 import json
@@ -58,15 +59,16 @@ class Base(unittest.TestCase):
         except ImportError:
             sys.modules["resource"] = types.ModuleType("resource")
             cls.addClassCleanup(cls._unload)
-        from scripts import eval_generator_only
-        from src.evaluation import generator_only
-        cls.script, cls.go = eval_generator_only, generator_only
+        cls.script = importlib.import_module("scripts.eval_generator_only")
 
     @staticmethod
     def _unload():
         for name in [n for n in sys.modules if n in ("resource", "scripts.eval_generator_only", "scripts.generate_candidates")
                      or n.split(".")[:2] == ["src", "evaluation"]]:
             del sys.modules[name]
+            parent, _, child = name.rpartition(".")
+            if child in vars(sys.modules.get(parent, object)):  # Else `from scripts import ...` in another test finds the old module.
+                delattr(sys.modules[parent], child)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
