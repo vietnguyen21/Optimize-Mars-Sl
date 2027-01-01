@@ -22,6 +22,7 @@ from src.training.runtime import dataset_fingerprint, resolve_db
 from src.training.train_sft_generator import CompletionOnlyDataCollator
 
 CONTROL_TOKENS = 2048
+JOINT_FORMATS = ('v2', 'v2chat')  # The joint files fit both; the recipe chooses one later.
 SCHEMA_FILE, TRACE_FILE, SHEET_FILE, REPORT_FILE = 'sft_schema.jsonl', 'sft_trace.jsonl', 'trace_sheet.csv', 'report.json'
 JOINT_FILE, JOINT_TRACE_FILE = 'sft_schema_len3072.jsonl', 'sft_schema_len3072_trace.jsonl'
 QA_FILE = 'qa.zip'
@@ -62,15 +63,16 @@ def as_json(value):
 
 
 class Lengths:
-    """Token counts of training examples, as the trainer encodes them."""
+    """Token counts of training examples, as the trainer encodes them; of several prompt formats the longest count."""
 
-    def __init__(self, tokenizer):
-        self.collator = CompletionOnlyDataCollator(tokenizer, max_length=10 ** 9)
+    def __init__(self, tokenizer, prompt_formats=('v2',)):
+        self.collators = [CompletionOnlyDataCollator(tokenizer, max_length=10 ** 9, prompt_format=name) for name in prompt_formats]
 
     def __call__(self, row):
         """(whole example, completion)."""
-        item = self.collator.encode_example(row)
-        return len(item['input_ids']), len(item['input_ids']) - item['pred_position'] - 1
+        items = [collator.encode_example(row) for collator in self.collators]
+        return (max(len(item['input_ids']) for item in items),
+                max(len(item['input_ids']) - item['pred_position'] - 1 for item in items))
 
 
 def database_texts(db_id, rows, db_dir, bird_root):
@@ -272,13 +274,14 @@ def build_joint(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tok
     """As build, for `schema` with `len3072`, without and with the outline. schema_path: the file of the `schema` screen,
     read only to count the rows that keep its text.
 
-    The outline counts towards the limit and is never dropped: M33 P5 names values, descriptions, then the row."""
+    The outline counts towards the limit and is never dropped: M33 P5 names values, descriptions, then the row.
+    A row is as long as in the longer of JOINT_FORMATS; only the rows of the control are found with v2."""
     out = Path(out_dir)
     report = finished_report(out, provenance, db_dir, bird_root)
     if report:
         return report
-    source, lengths = read_frozen(sft_path, sft_sha256), Lengths(tokenizer)
-    control = control_rows(source, expected, lengths)
+    source, lengths = read_frozen(sft_path, sft_sha256), Lengths(tokenizer, JOINT_FORMATS)
+    control = control_rows(source, expected, Lengths(tokenizer))
     screen = dict(zip(control, read_frozen(schema_path, schema_sha256), strict=True))
     rows = dict(enumerate(source))
     by_db = rows_by_database(rows, data_dir, db_dir, bird_root)
@@ -286,6 +289,7 @@ def build_joint(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tok
     print(f'{len(rows)} rows, {len(by_db)} databases', flush=True)
     traced, trace_counts = build_trace(rows, db_dir, lengths, limit=math.inf)
     texts, files = saved_texts(by_db, out, db_dir, bird_root), {}
+    by_format = {name: Lengths(tokenizer, (name,)) for name in JOINT_FORMATS}
     for name, candidates in ((JOINT_FILE, rows), (JOINT_TRACE_FILE, traced)):
         print(f'building {name}', flush=True)
         built, counts = build_schema(candidates, texts, lengths, leave_out=True)
@@ -298,6 +302,7 @@ def build_joint(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tok
             rows_left_out_by_database=dict(sorted(left_out.items())), rows_the_control_drops=len(built.keys() - control.keys()),
             rows_with_the_text_of_the_schema_screen=sum(built[line]['schema'] == row['schema'] for line, row in screen.items() if line in built),
             rows_with_outline=sum('think_steps' in row for row in built.values()),
+            longest_example_by_format={key: max(measure(row)[0] for row in built.values()) for key, measure in by_format.items()},
             longest_prompt=max(whole - completion for whole, completion in sizes),
             longest_completion=longest, output_cap=output_cap(longest))
     report = dict(code=provenance, input=dict(sha256=sft_sha256, rows=len(source), schema_screen_sha256=schema_sha256),

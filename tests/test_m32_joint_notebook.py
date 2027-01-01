@@ -57,6 +57,7 @@ class JointDataTests(leader.DataTests):
         for name, item in report["files"].items():
             self.assertIn(f"{name}: {item['rows']} dòng, sha256 {item['sha256']}", output)
             self.assertIn(f"Dòng bỏ hẳn: {item['rows_left_out']}, theo database: {{'shop': {item['rows_left_out']}}}", output)
+            self.assertIn(f"Dài nhất: cả dòng {item['longest_example']} (theo kiểu prompt: {item['longest_example_by_format']})", output)
         for line in ("Dòng xét: 60", "SQL không đọc được 1, không xác định được cột hoặc khoá nối 1", "HOÀN TẤT"):
             self.assertIn(line, output)
 
