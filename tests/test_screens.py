@@ -3,6 +3,7 @@ import contextlib
 import copy
 import hashlib
 import inspect
+import itertools
 import io
 import json
 import os
@@ -397,7 +398,8 @@ class TestFinalRecipe(unittest.TestCase):
                 ((), "one or more different names"), (("cosine", "cosine"), "one or more different names"),
                 *(((name, "cosine"), "one or more different names") for name in ("control", "rank64", "longcot", "fp16", "gold_tables", "check20", "mem3072", "other")),
                 (("schema", "trace"), "joint data file for .*'schema', 'trace'.* is missing"),
-                (("len3072", "schema", "cosine"), "joint data file for .*'len3072', 'schema'.* is missing"),
+                (("len3072", "schema", "cosine"), "joint data file for .*'len3072', 'schema'.* is not pinned yet. Nothing was written"),
+                (("len3072", "schema", "trace"), "joint data file for .*'len3072', 'schema', 'trace'.* is not pinned yet"),
                 (("len3072", "trace"), "joint data file for .*'len3072', 'trace'.* is missing"),  # sft_trace.jsonl has 6,697 rows.
                 (("epoch2",), "epoch2 without cosine"), (("chat", "epoch2"), "epoch2 without cosine")):
             for name in rs.FINAL:
@@ -409,6 +411,59 @@ class TestFinalRecipe(unittest.TestCase):
         for seed in (0, 41, 45):
             with self.assertRaisesRegex(SystemExit, f"Refusing final-jepa with seed {seed}"):
                 self.config("cosine", seed=seed)
+
+    def test_recipes_accepted_before_the_joint_file_are_unchanged(self):
+        # Configuration, Notebook 02 variables and evaluation arguments of every recipe accepted by e58593b, recorded there.
+        root, accepted = PurePosixPath("/d"), {}
+        for size in range(1, 7):
+            for factors in itertools.combinations(("cosine", "epoch2", "schema", "trace", "len3072", "chat"), size):
+                if len({"schema", "trace", "len3072"} & set(factors)) > 1 or "epoch2" in factors and "cosine" not in factors:
+                    continue
+                for name, seed in self.RUNS:
+                    config = self.config(*factors, name=name, seed=seed)
+                    accepted[f"{name} {seed} {' '.join(factors)}"] = [
+                        config, rs.training_env(config, root), rs.evaluation_args(name, config, root, root / "c")]
+        self.assertEqual((len(accepted), hashlib.sha256(json.dumps(accepted, sort_keys=True).encode()).hexdigest()[:16]),
+                         (138, "6bf8b5f76fc9685a"))
+
+    def test_an_unpinned_joint_file_stops_every_run_before_drive(self):
+        joint = {key: dict.fromkeys(values) for key, values in rs.JOINT_DATA.items()}
+        for factors in ('"len3072", "schema"', '"trace", "schema", "chat", "len3072"'):
+            with patch.object(rs, "JOINT_DATA", joint):
+                self.assertFileRefused(f'{{"state": "frozen", "factors": [{factors}]}}', "not pinned yet")
+        pair = frozenset({"schema", "len3072"})
+        for key in ("sft_data", "sft_sha256", "expected_rows"):  # One value left open is enough.
+            values = dict(dict(sft_data="f", sft_sha256="s", expected_rows=9), **{key: None})
+            with patch.dict(rs.JOINT_DATA, {pair: values}), self.assertRaisesRegex(SystemExit, "not pinned yet"):
+                self.config("schema", "len3072")
+
+    def test_a_pinned_joint_file_gives_data_rows_and_steps(self):
+        pair, three = frozenset({"schema", "len3072"}), frozenset({"schema", "len3072", "trace"})
+        self.assertEqual(set(rs.JOINT_DATA), {pair, three})
+        pinned = {pair: dict(sft_data="runs/j/a.jsonl", sft_sha256="a", expected_rows=6993),
+                  three: dict(sft_data="runs/j/b.jsonl", sft_sha256="b", expected_rows=6985, max_new_tokens=576)}
+        for key, values in pinned.items():
+            self.assertEqual(set(rs.JOINT_DATA[key]), set(values))
+        with patch.object(rs, "JOINT_DATA", pinned):
+            for own, values, steps in ((("schema", "len3072"), pinned[pair], 875), (("trace", "len3072", "schema"), pinned[three], 874)):
+                for more, changes in (((), {}), (("chat",), dict(prompt_format="v2chat")),
+                                      (("cosine",), dict(lr_schedule="cosine", warmup_steps=44)),
+                                      (("epoch2", "chat", "cosine"), dict(prompt_format="v2chat", lr_schedule="cosine",
+                                                                          max_steps=2 * steps, warmup_steps=round(steps / 10)))):
+                    with self.subTest(own + more):
+                        self.assertEqual(self.config(*more, *own), {
+                            **rs.CONTROL, **values, "max_length": 3072, "max_prompt_length": 3072, "schema_mode": "sprime_rich",
+                            "max_steps": steps, **changes, "factors": [*more, *own], "recipe_sha256": "r"})
+                config = self.config(*own)
+                env, args = rs.training_env(config, Path("/d")), rs.evaluation_args("final-jepa", config, Path("/d"), Path("/d/c"))
+                self.assertEqual([env[k] for k in ("SFT_DATA", "SFT_EXPECTED_ROWS", "MAX_LENGTH", "MAX_STEPS")],
+                                 [f"/d/{values['sft_data']}", str(values["expected_rows"]), "3072", str(steps)])
+                options = dict(zip(args[::2], args[1::2]))
+                self.assertEqual([options[k] for k in ("--schema-mode", "--max-prompt-length", "--max-new-tokens")],
+                                 ["sprime_rich", "3072", str(values.get("max_new_tokens", 256))])
+            for other in (("schema", "trace"), ("trace", "len3072")):
+                with self.assertRaisesRegex(SystemExit, "is missing"):
+                    self.config(*other)
 
     def test_every_factor_keeps_its_values(self):
         steps = {"start_from", "max_steps", "warmup_steps"}

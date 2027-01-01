@@ -2,14 +2,18 @@
 
 Both hold exactly the rows the control keeps at 2,048 tokens, in the same order. `schema` changes only the field "schema";
 `trace` only adds "think_steps". See rich_schema.py and sql_trace.py for the two texts.
+
+build_joint writes the two files for `schema` with `len3072` (M33 P5): every filtered row is a candidate at 3,072 tokens.
 """
 import csv
 import io
 import json
+import math
 import os
 import random
 import sqlite3
 import zipfile
+from collections import Counter
 from pathlib import Path
 
 from src.training import rich_schema, sql_trace
@@ -19,6 +23,7 @@ from src.training.train_sft_generator import CompletionOnlyDataCollator
 
 CONTROL_TOKENS = 2048
 SCHEMA_FILE, TRACE_FILE, SHEET_FILE, REPORT_FILE = 'sft_schema.jsonl', 'sft_trace.jsonl', 'trace_sheet.csv', 'report.json'
+JOINT_FILE, JOINT_TRACE_FILE = 'sft_schema_len3072.jsonl', 'sft_schema_len3072_trace.jsonl'
 QA_FILE = 'qa.zip'
 SHEET_ROWS, SHEET_SEED = 50, 42
 SHEET_HEAD = ('dòng (đếm từ 0 trong sft_train_filtered.jsonl)', 'database', 'câu hỏi', 'SQL mẫu', 'dàn ý',
@@ -42,6 +47,10 @@ def write_once(path, data):
     part.write_bytes(data)
     check_owner()
     os.replace(part, path)
+
+
+def read_jsonl(path):
+    return [json.loads(line) for line in Path(path).read_bytes().split(b'\n') if line]
 
 
 def jsonl(rows):
@@ -76,8 +85,8 @@ def database_texts(db_id, rows, db_dir, bird_root):
     return dict(db_id=db_id, parts=parts, matched={str(line): values for line, values in zip(rows, matched)})
 
 
-def build_trace(rows, db_dir, lengths):
-    """({line: row with its outline, or unchanged}, counts); rows = {line: row}."""
+def build_trace(rows, db_dir, lengths, limit=None):
+    """({line: row with its outline, or unchanged}, counts); rows = {line: row}. limit: of a whole example, CONTROL_TOKENS."""
     connections, out, longest = {}, {}, 0
     counts = dict(with_trace=0, unparsable=0, unresolved=0, over_2048=0)
     try:
@@ -88,7 +97,7 @@ def build_trace(rows, db_dir, lengths):
             connection, schema = connections[row['db_id']]
             try:
                 new = dict(row, think_steps=sql_trace.trace(row['answer'], schema, connection))
-                cause = 'with_trace' if lengths(new)[0] <= CONTROL_TOKENS else 'over_2048'
+                cause = 'with_trace' if lengths(new)[0] <= (limit or CONTROL_TOKENS) else 'over_2048'
             except sql_trace.Unparsable:
                 cause = 'unparsable'
             except sql_trace.Unresolved:
@@ -102,8 +111,10 @@ def build_trace(rows, db_dir, lengths):
     return out, dict(counts, longest_completion=longest, output_cap=output_cap(longest))
 
 
-def build_schema(rows, texts, lengths, limit=rich_schema.MAX_TOKENS):
-    """({line: row with the richer schema}, counts); texts = {db_id: database_texts(...)}."""
+def build_schema(rows, texts, lengths, limit=rich_schema.MAX_TOKENS, leave_out=False):
+    """({line: row with the richer schema}, counts); texts = {db_id: database_texts(...)}.
+
+    A row over the limit after every step stops the build, or is left out with leave_out."""
     out, steps, over = {}, {name: 0 for name, _ in rich_schema.STEPS}, {name: 0 for name, _ in rich_schema.STEPS}
     longest = 0
     for line, row in rows.items():
@@ -112,11 +123,18 @@ def build_schema(rows, texts, lengths, limit=rich_schema.MAX_TOKENS):
         def count(text):
             sizes.append(lengths(dict(row, schema=text))[0])
             return sizes[-1]
-        text, step = rich_schema.fitted_text(saved['parts'], saved['matched'][str(line)], None, count, limit)
-        out[line] = dict(row, schema=text)
-        steps[step] += 1
+        try:
+            text, step = rich_schema.fitted_text(saved['parts'], saved['matched'][str(line)], None, count, limit)
+        except ValueError:
+            if not leave_out or len(sizes) < len(rich_schema.STEPS):  # Fewer sizes: the row could not be measured.
+                raise
+            step = None
         for name, size in zip(over, sizes):
             over[name] += size > limit
+        if step is None:
+            continue
+        out[line] = dict(row, schema=text)
+        steps[step] += 1
         longest = max(longest, sizes[-1])
     return out, {'rows_over_limit_after_step': over, 'rows_by_final_step': steps, 'limit': limit, 'longest_example': longest}
 
@@ -142,13 +160,13 @@ def held_out_databases(data_dir, bird_root):
     return {*manifest['cal_a_db_ids'], *manifest['cal_b_db_ids'], *dev}
 
 
-def write_qa_zip(path, out, db_ids, db_dir, bird_root):
+def write_qa_zip(path, out, report, db_dir, bird_root):
     """Everything needed to rebuild both files without the 32 GB of databases."""
     part, ddl = path.with_name(f'.part-{path.name}'), {}
     with zipfile.ZipFile(part, 'w', zipfile.ZIP_DEFLATED) as z:
-        for name in (SCHEMA_FILE, TRACE_FILE, SHEET_FILE, REPORT_FILE):
+        for name in (*report['files'], REPORT_FILE):
             z.write(out / name, name)
-        for db_id in db_ids:
+        for db_id in report['databases']:
             z.write(out / 'databases' / f'{db_id}.json', f'databases/{db_id}.json')
             for file in sorted(rich_schema.description_folder(bird_root, db_id).glob('*.csv')):
                 z.write(file, f'descriptions/{db_id}/{file.name}')
@@ -159,29 +177,37 @@ def write_qa_zip(path, out, db_ids, db_dir, bird_root):
     os.replace(part, path)
 
 
-def build(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tokenizer, out_dir, provenance):
-    """Writes both files, the reading sheet, the report and the zip for qa into out_dir; returns the report.
+def finished_report(out, provenance, db_dir, bird_root):
+    """Report of a finished folder after a check of its files; None when the build is not finished."""
+    if not (out / REPORT_FILE).exists():
+        return None
+    report = json.loads((out / REPORT_FILE).read_text('utf-8'))
+    wrong = [name for name, item in report['files'].items() if dataset_fingerprint(out / name) != item['sha256']]
+    if wrong or report['code'] != provenance:
+        raise SystemExit(f'{out} differs from its report ({", ".join(wrong) or "code"}): stop and report')
+    if not (out / QA_FILE).exists():
+        write_qa_zip(out / QA_FILE, out, report, db_dir, bird_root)
+    return report
 
-    expected = (rows the control keeps, rows it drops). A finished folder is only read. After a cut the databases already
-    scanned are read back; every other file is built again and must come out identical."""
-    from scripts.prepare_bird import schema_ddl
-    out, report_path = Path(out_dir), Path(out_dir) / REPORT_FILE
-    if report_path.exists():
-        report = json.loads(report_path.read_text('utf-8'))
-        wrong = [name for name, item in report['files'].items() if dataset_fingerprint(out / name) != item['sha256']]
-        if wrong or report['code'] != provenance:
-            raise SystemExit(f'{out} differs from its report ({", ".join(wrong) or "code"}): stop and report')
-        if not (out / QA_FILE).exists():
-            write_qa_zip(out / QA_FILE, out, report['databases'], db_dir, bird_root)
-        return report
-    if dataset_fingerprint(sft_path) != sft_sha256:
-        raise SystemExit(f'{sft_path} differs from the frozen sha256; stop and report')
-    source = [json.loads(line) for line in Path(sft_path).read_bytes().split(b'\n') if line]
-    lengths = Lengths(tokenizer)
+
+def read_frozen(path, sha256):
+    if dataset_fingerprint(path) != sha256:
+        raise SystemExit(f'{path} differs from the frozen sha256; stop and report')
+    return read_jsonl(path)
+
+
+def control_rows(source, expected, lengths):
+    """{line: row} of the rows the control keeps; expected = (rows it keeps, rows it drops)."""
     rows = {line: row for line, row in enumerate(source) if lengths(row)[0] <= CONTROL_TOKENS}
     if (len(rows), len(source) - len(rows)) != tuple(expected):
         raise SystemExit(f'{len(rows)} rows kept, {len(source) - len(rows)} dropped at {CONTROL_TOKENS} tokens, '
                          f'expected {tuple(expected)}; stop and report')
+    return rows
+
+
+def rows_by_database(rows, data_dir, db_dir, bird_root):
+    """{db_id: {line: row}}; stops at a held-out database, a missing description folder or another schema."""
+    from scripts.prepare_bird import schema_ddl
     by_db = {}
     for line, row in rows.items():
         by_db.setdefault(row['db_id'], {})[line] = row
@@ -192,11 +218,11 @@ def build(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tokenizer
         rich_schema.description_folder(bird_root, db_id)  # Missing: stop here, not after the long part.
         if {row['schema'] for row in group.values()} != {schema_ddl(resolve_db(db_dir, db_id))}:
             raise SystemExit(f'The schema of {db_id} in the training file differs from its database; stop and report')
+    return by_db
 
-    print(f'{len(rows)} rows, {len(by_db)} databases; building {TRACE_FILE}', flush=True)
-    trace_rows, trace_counts = build_trace(rows, db_dir, lengths)
-    write_once(out / TRACE_FILE, jsonl(trace_rows.values()))
-    write_once(out / SHEET_FILE, trace_sheet(trace_rows))
+
+def saved_texts(by_db, out, db_dir, bird_root):
+    """{db_id: database_texts(...)}, each written to the folder, so that a later launch reads it back."""
     texts = {}
     for i, db_id in enumerate(sorted(by_db), 1):
         saved = out / 'databases' / f'{db_id}.json'
@@ -204,6 +230,27 @@ def build(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tokenizer
             print(f'values of database {i}/{len(by_db)}: {db_id}', flush=True)
             write_once(saved, as_json(database_texts(db_id, by_db[db_id], db_dir, bird_root)))
         texts[db_id] = json.loads(saved.read_text('utf-8'))
+    return texts
+
+
+def build(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tokenizer, out_dir, provenance):
+    """Writes both files, the reading sheet, the report and the zip for qa into out_dir; returns the report.
+
+    expected = (rows the control keeps, rows it drops). A finished folder is only read. After a cut the databases already
+    scanned are read back; every other file is built again and must come out identical."""
+    out = Path(out_dir)
+    report = finished_report(out, provenance, db_dir, bird_root)
+    if report:
+        return report
+    source, lengths = read_frozen(sft_path, sft_sha256), Lengths(tokenizer)
+    rows = control_rows(source, expected, lengths)
+    by_db = rows_by_database(rows, data_dir, db_dir, bird_root)
+
+    print(f'{len(rows)} rows, {len(by_db)} databases; building {TRACE_FILE}', flush=True)
+    trace_rows, trace_counts = build_trace(rows, db_dir, lengths)
+    write_once(out / TRACE_FILE, jsonl(trace_rows.values()))
+    write_once(out / SHEET_FILE, trace_sheet(trace_rows))
+    texts = saved_texts(by_db, out, db_dir, bird_root)
     print(f'building {SCHEMA_FILE}', flush=True)
     schema_rows, schema_counts = build_schema(rows, texts, lengths)
     write_once(out / SCHEMA_FILE, jsonl(schema_rows.values()))
@@ -215,6 +262,48 @@ def build(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tokenizer
     report = dict(code=provenance, input=dict(sha256=sft_sha256, rows=len(source), kept=len(rows), dropped=len(source) - len(rows)),
                   sqlite=sqlite3.sqlite_version, files=files, schema=dict(schema_counts, tables_without_description_file=no_csv),
                   trace=trace_counts, databases=sorted(by_db))
-    write_once(report_path, as_json(report))
-    write_qa_zip(out / QA_FILE, out, report['databases'], db_dir, bird_root)
+    write_once(out / REPORT_FILE, as_json(report))
+    write_qa_zip(out / QA_FILE, out, report, db_dir, bird_root)
+    return report
+
+
+def build_joint(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tokenizer, out_dir, provenance,
+                schema_path, schema_sha256):
+    """As build, for `schema` with `len3072`, without and with the outline. schema_path: the file of the `schema` screen,
+    read only to count the rows that keep its text.
+
+    The outline counts towards the limit and is never dropped: M33 P5 names values, descriptions, then the row."""
+    out = Path(out_dir)
+    report = finished_report(out, provenance, db_dir, bird_root)
+    if report:
+        return report
+    source, lengths = read_frozen(sft_path, sft_sha256), Lengths(tokenizer)
+    control = control_rows(source, expected, lengths)
+    screen = dict(zip(control, read_frozen(schema_path, schema_sha256), strict=True))
+    rows = dict(enumerate(source))
+    by_db = rows_by_database(rows, data_dir, db_dir, bird_root)
+
+    print(f'{len(rows)} rows, {len(by_db)} databases', flush=True)
+    traced, trace_counts = build_trace(rows, db_dir, lengths, limit=math.inf)
+    texts, files = saved_texts(by_db, out, db_dir, bird_root), {}
+    for name, candidates in ((JOINT_FILE, rows), (JOINT_TRACE_FILE, traced)):
+        print(f'building {name}', flush=True)
+        built, counts = build_schema(candidates, texts, lengths, leave_out=True)
+        write_once(out / name, jsonl(built.values()))
+        sizes = [lengths(row) for row in built.values()]
+        longest = max(completion for _, completion in sizes)
+        left_out = Counter(row['db_id'] for line, row in rows.items() if line not in built)
+        files[name] = dict(
+            counts, rows=len(built), sha256=dataset_fingerprint(out / name), rows_left_out=left_out.total(),
+            rows_left_out_by_database=dict(sorted(left_out.items())), rows_the_control_drops=len(built.keys() - control.keys()),
+            rows_with_the_text_of_the_schema_screen=sum(built[line]['schema'] == row['schema'] for line, row in screen.items() if line in built),
+            rows_with_outline=sum('think_steps' in row for row in built.values()),
+            longest_prompt=max(whole - completion for whole, completion in sizes),
+            longest_completion=longest, output_cap=output_cap(longest))
+    report = dict(code=provenance, input=dict(sha256=sft_sha256, rows=len(source), schema_screen_sha256=schema_sha256),
+                  sqlite=sqlite3.sqlite_version, files=files,
+                  candidates_without_outline={cause: trace_counts[cause] for cause in ('unparsable', 'unresolved')},
+                  databases=sorted(by_db))
+    write_once(out / REPORT_FILE, as_json(report))
+    write_qa_zip(out / QA_FILE, out, report, db_dir, bird_root)
     return report

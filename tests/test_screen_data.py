@@ -1,6 +1,7 @@
 """T98 phase B1: training files of the screens `schema` and `trace` (schema text, outline, builder); no Colab or network."""
 import contextlib
 import csv
+import hashlib
 import inspect
 import io
 import json
@@ -8,6 +9,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 import types
 import unittest
 import zipfile
@@ -16,7 +18,7 @@ from unittest.mock import patch
 
 from scripts import build_screen_data
 from scripts.prepare_bird import schema_ddl
-from src.training import rich_schema, screen_data, sql_trace
+from src.training import rich_schema, run_owner, screen_data, sql_trace
 
 SHOP = """
 CREATE TABLE person (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, city TEXT, "home town" TEXT);
@@ -330,6 +332,17 @@ class TestBuild(World):
             self.assertEqual(list(counts["rows_over_limit_after_step"].values()), over)
             self.assertEqual(counts["longest_example"], limit)
 
+    def test_the_bytes_of_both_files_equal_those_of_the_commit_before_the_joint_file(self):
+        # Recorded by running this build on e58593b; the report without the SQLite version of the machine.
+        report = self.build()
+        del report["sqlite"]
+        found = {name: hashlib.sha256((self.root / "out" / name).read_bytes()).hexdigest()[:16]
+                 for name in ("sft_schema.jsonl", "sft_trace.jsonl", "trace_sheet.csv", "databases/shop.json")}
+        found["report"] = hashlib.sha256(json.dumps(report).encode()).hexdigest()[:16]
+        self.assertEqual(found, {
+            "sft_schema.jsonl": "58a38bc8a72b2117", "sft_trace.jsonl": "dd77ae439f7eb3e9", "trace_sheet.csv": "cfe6fe545a02373f",
+            "databases/shop.json": "01f69be149b8bb40", "report": "6d4b1e8f05cfd01d"})
+
     def test_output_cap(self):
         self.assertEqual([screen_data.output_cap(n) for n in (1, 204, 205, 256, 257, 512)], [256, 256, 320, 320, 384, 640])
 
@@ -362,6 +375,181 @@ class TestBuild(World):
             self.assertIn("sqlite_sequence", [name for _, name, _, _ in json.loads(z.read("train_sqlite_master.json"))["shop"]])
         for (line, matched), row in zip(saved["matched"].items(), self.read("sft_schema.jsonl"), strict=True):
             self.assertEqual(rich_schema.schema_text(saved["parts"], matched), row["schema"], line)
+
+
+class JointWorld(World):
+    """60 rows of `shop`. Four of them are long: with the richer text they reach the limit of 3,072 tokens exactly with all
+    parts (56), without values (57), without descriptions (58), and never (59). The control drops these four."""
+
+    def runTest(self):
+        """Lets another module use this world without a test of its own."""
+
+    def setUp(self):
+        super().setUp()
+        # A description longer than an outline: row 57 then still fits with its outline, without descriptions.
+        (self.folder / "Person.csv").write_text(HEAD + "name,,\"full, name" + " of the person" * 10 + "\"\n", encoding="utf-8")
+        self.sft = self.root / "sft.jsonl"
+        self.lengths = screen_data.Lengths(WordTokenizer())
+        self.write()
+
+    def row(self, line, words=0, gold="SELECT name FROM person WHERE city = 'New York'", db_id="shop"):
+        return dict(question_id=f"sft_train:{line}", db_id=db_id, question=f"{QUESTION} No {line + 100}" + " x" * words,
+                    evidence="", schema=schema_ddl(str(self.root / "db" / "shop.sqlite")), answer=gold)
+
+    def sizes(self, row):
+        """Tokens of the example after each step of the rule."""
+        parts = rich_schema.build_parts(self.connection, self.schema, self.folder)
+        matched = rich_schema.match_values(self.connection, self.schema, [(row["question"], "")])[0]
+        return [self.lengths(dict(row, schema=rich_schema.schema_text(parts, matched, **options)))[0] for _, options in rich_schema.STEPS]
+
+    def write(self, *more, gold="SELECT name FROM person WHERE city = 'New York'"):
+        full, no_values, names = self.sizes(self.row(0))
+        words = (3072 - full, 3072 - no_values, 3072 - names, 3073 - names)
+        self.rows = [self.row(line, gold=gold) for line in range(56)] + [self.row(56 + i, n, gold) for i, n in enumerate(words)]
+        self.rows[1]["answer"], self.rows[2]["answer"] = "SELECT * FROM person", "SELECT nope FROM person"
+        self.rows += more
+        self.sft.write_bytes(screen_data.jsonl(self.rows))
+
+    def inputs(self, expected, out):
+        return (self.sft, screen_data.dataset_fingerprint(self.sft), expected, self.root / "data", self.root / "db",
+                self.root / "bird", WordTokenizer(), self.root / out, dict(commit="c"))
+
+    def joint(self, out="joint", expected=(56, 4), **changes):
+        """Both commands: the files of the two screens, then the joint files."""
+        with contextlib.redirect_stdout(io.StringIO()) as self.output:
+            if not (self.root / "screens").exists():
+                screen_data.build(*self.inputs(expected, "screens"))
+            path = self.root / "screens" / screen_data.SCHEMA_FILE
+            last = dict(dict(schema_path=path, schema_sha256=screen_data.dataset_fingerprint(path)), **changes)
+            return screen_data.build_joint(*self.inputs(expected, out), **last)
+
+    def read(self, name, out="joint"):
+        return {int(row["question_id"].split(":")[1]): row for row in screen_data.read_jsonl(self.root / out / name)}
+
+
+class TestJoint(JointWorld):
+    PLAIN, TRACE = screen_data.JOINT_FILE, screen_data.JOINT_TRACE_FILE
+
+    def test_the_rule_drops_values_then_descriptions_then_the_row(self):
+        for line, over in ((56, 0), (57, 1), (58, 2), (59, 3)):
+            self.assertEqual(sum(size > 3072 for size in self.sizes(self.rows[line])), over)
+            self.assertGreater(self.lengths(self.rows[line])[0], 2048)
+        files = self.joint()["files"]
+        rows = self.read(self.PLAIN)
+        self.assertEqual(list(rows), [*range(59)])  # In the order of the source; 56 to 58 are candidates again, 59 never fits.
+        seen = [("example: [" in rows[line]["schema"], "full, name" in rows[line]["schema"]) for line in (0, 56, 57, 58)]
+        self.assertEqual(seen, [(True, True), (True, True), (False, True), (False, False)])
+        self.assertEqual([self.lengths(rows[line])[0] for line in (56, 57, 58)], [3072] * 3)
+        self.assertEqual([dict(row, schema="") for row in rows.values()], [dict(row, schema="") for row in self.rows[:59]])
+        report = files[self.PLAIN]
+        self.assertEqual({k: report[k] for k in ("rows", "rows_left_out", "rows_left_out_by_database", "rows_the_control_drops",
+                                                 "longest_example", "rows_with_outline", "limit", "output_cap")},
+                         dict(rows=59, rows_left_out=1, rows_left_out_by_database=dict(shop=1), rows_the_control_drops=3,
+                              longest_example=3072, rows_with_outline=0, limit=3072, output_cap=256))
+        self.assertEqual(list(report["rows_by_final_step"].values()), [57, 1, 1])
+        self.assertEqual(list(report["rows_over_limit_after_step"].values()), [3, 2, 1])
+        longest = max(self.lengths(row)[0] - self.lengths(row)[1] for row in rows.values())
+        self.assertEqual(report["longest_prompt"], longest)
+
+    def test_the_outline_counts_towards_the_limit_and_is_kept(self):
+        report = self.joint()
+        plain, trace, old = self.read(self.PLAIN), self.read(self.TRACE), self.read("sft_trace.jsonl", "screens")
+        self.assertEqual(list(trace), [*range(58)])  # 58 fits only without its outline.
+        self.assertEqual([line for line, row in trace.items() if "think_steps" not in row], [1, 2])
+        self.assertEqual({line: row.get("think_steps") for line, row in trace.items() if line < 56},
+                         {line: row.get("think_steps") for line, row in old.items()})
+        seen = [("example: [" in trace[line]["schema"], "full, name" in trace[line]["schema"]) for line in (0, 56, 57)]
+        self.assertEqual(seen, [(True, True), (False, True), (False, False)])
+        self.assertTrue(all(self.lengths(row)[0] <= 3072 for row in trace.values()))
+        for line in range(56):
+            self.assertEqual(trace[line]["schema"], plain[line]["schema"])
+        item = report["files"][self.TRACE]
+        longest = max(self.lengths(row)[1] for row in trace.values())
+        self.assertEqual((item["rows"], item["rows_left_out"], item["rows_with_outline"], item["longest_completion"], item["output_cap"]),
+                         (58, 2, 56, longest, screen_data.output_cap(longest)))
+        self.assertEqual(report["candidates_without_outline"], dict(unparsable=1, unresolved=1))
+
+    def test_rows_of_the_schema_screen_keep_their_text(self):
+        # With this limit the control keeps row 56 too; with its outline that row loses the values.
+        limit = self.lengths(self.rows[56])[0]
+        with patch.object(screen_data, "CONTROL_TOKENS", limit):
+            files = self.joint(expected=(57, 3))["files"]
+        screen, plain, trace = self.read(screen_data.SCHEMA_FILE, "screens"), self.read(self.PLAIN), self.read(self.TRACE)
+        self.assertEqual(list(screen), [*range(57)])
+        self.assertEqual({line: plain[line] for line in screen}, screen)
+        self.assertEqual([line for line in screen if trace[line]["schema"] != screen[line]["schema"]], [56])
+        self.assertEqual([files[name]["rows_with_the_text_of_the_schema_screen"] for name in (self.PLAIN, self.TRACE)], [57, 56])
+
+    def test_a_row_that_cannot_be_measured_is_not_left_out(self):
+        del self.rows[59]["answer"]
+        rows = {59: self.rows[59]}
+        texts = dict(shop=screen_data.database_texts("shop", rows, self.root / "db", self.root / "bird"))
+        with self.assertRaisesRegex(ValueError, "requires answer"):
+            screen_data.build_schema(rows, texts, self.lengths, leave_out=True)
+
+    def test_a_changed_gold_changes_no_schema_text(self):
+        self.joint("a")
+        self.write(gold="SELECT city FROM person WHERE name = 'Ann Lee'")  # As many tokens, so the same steps.
+        with contextlib.redirect_stdout(io.StringIO()):
+            screen_data.build(*self.inputs((56, 4), "screens_b"))
+        path = self.root / "screens_b" / screen_data.SCHEMA_FILE
+        self.joint("b", schema_path=path, schema_sha256=screen_data.dataset_fingerprint(path))
+        for name in (self.PLAIN, self.TRACE):
+            a, b = self.read(name, "a"), self.read(name, "b")
+            self.assertEqual({line: row["schema"] for line, row in a.items()}, {line: row["schema"] for line, row in b.items()})
+            self.assertFalse([line for line, row in b.items() if "in question: ['Ann Lee']" in row["schema"]])
+            self.assertNotEqual(a[0]["answer"], b[0]["answer"])
+
+    def test_a_held_out_database_stops_the_build(self):
+        manifest = self.root / "data" / "manifest.json"
+        for held in ("cala", "calb", "devdb"):  # One long row: the control drops it, so the first builder does not stop.
+            self.write(self.row(60, 3000, db_id=held))
+            with self.subTest(held), self.assertRaisesRegex(SystemExit, f"Held-out databases.*{held}"):
+                self.joint(expected=(56, 5))
+        manifest.write_text(json.dumps(dict(cal_a_db_ids=[], cal_b_db_ids=["y"])))
+        with self.assertRaisesRegex(SystemExit, "held-out databases are not known"):
+            self.joint(expected=(56, 5))
+        self.assertFalse((self.root / "joint").exists())
+
+    def test_another_input_stops_before_anything_is_written(self):
+        self.joint("first")
+        for message, change in (("sft_schema.jsonl differs from the frozen sha256", dict(schema_sha256="0" * 64)),
+                                ("56 rows kept, 4 dropped", dict(expected=(57, 3)))):
+            with self.assertRaisesRegex(SystemExit, message):
+                self.joint(**change)
+        self.sft.write_bytes(self.sft.read_bytes() + b"\n")
+        with patch.object(screen_data, "dataset_fingerprint", return_value="other"), self.assertRaisesRegex(SystemExit, "sft.jsonl differs"):
+            screen_data.build_joint(self.sft, "0" * 64, *self.inputs((56, 4), "joint")[2:], schema_path="x", schema_sha256="other")
+        self.assertFalse((self.root / "joint").exists())
+
+    def test_a_cut_build_goes_on_and_a_finished_one_is_only_read(self):
+        whole, real = self.joint("whole"), screen_data.build_schema
+
+        def cut(*args, **kwargs):
+            if (self.root / "joint" / self.PLAIN).exists():
+                raise RuntimeError("cut")
+            return real(*args, **kwargs)
+        with patch.object(screen_data, "build_schema", cut), self.assertRaises(RuntimeError):
+            self.joint()
+        self.assertFalse((self.root / "joint" / "report.json").exists())
+        with patch.object(screen_data, "database_texts", side_effect=AssertionError("scanned again")):
+            self.assertEqual(self.joint(), whole)
+        for name in (self.PLAIN, self.TRACE, "report.json"):
+            self.assertEqual(*[(self.root / out / name).read_bytes() for out in ("joint", "whole")])
+        (self.root / "joint" / "qa.zip").unlink()
+        with patch.object(screen_data, "build_trace", side_effect=AssertionError("built again")):
+            self.assertEqual(self.joint(), whole)
+        with zipfile.ZipFile(self.root / "joint" / "qa.zip") as z:
+            self.assertLessEqual({self.PLAIN, self.TRACE, "report.json", "databases/shop.json"}, set(z.namelist()))
+        (self.root / "joint" / self.TRACE).write_bytes(b"other")
+        with self.assertRaisesRegex(SystemExit, "differs from its report"):
+            self.joint()
+
+    def test_the_report_and_the_log_hold_no_question_or_gold(self):
+        self.joint()
+        text = (self.root / "joint" / "report.json").read_text("utf-8") + self.output.getvalue()
+        for part in ("Who lives", "SELECT", "New York", "sft_train:"):
+            self.assertNotIn(part, text)
 
 
 class TestCommand(World):
@@ -397,6 +585,41 @@ class TestCommand(World):
         run()  # Finished: no database, no tokenizer.
         expected = ("688eda7a", (6697, 942), "runs/m7-m32-data-seed42/" + "a" * 12, dict(commit="a" * 40, code_hash="h"))
         self.assertEqual(calls, [(*expected, ("Qwen/Qwen2.5-Coder-3B-Instruct", "488639f")), (*expected, None)])
+
+    def test_the_joint_files_get_their_own_folder_and_one_owner(self):
+        drive, calls = self.root / "drive", []
+        drive.mkdir()
+        out = drive / "runs" / "m7-m32-joint-seed42" / ("a" * 12)
+
+        def joint(*args):
+            calls.append([arg.relative_to(drive).as_posix() if isinstance(arg, Path) else arg for arg in args])
+            for name in ("report.json", "qa.zip"):
+                (out / name).write_text("{}")
+            return {}
+        transformers = types.ModuleType("transformers")
+        transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda name, revision: revision[:7])
+
+        def run():
+            with patch.multiple(build_screen_data, build=None, build_joint=joint, unpack_databases=lambda root: None,
+                                code_provenance=lambda: dict(commit="a" * 40, dirty=False)), \
+                    patch.object(run_owner, "SESSION_FILE", self.root / "session"), patch.dict(sys.modules, transformers=transformers), \
+                    contextlib.redirect_stdout(io.StringIO()), patch.object(sys, "argv", ["build", "--joint", "--drive-root", str(drive)]):
+                build_screen_data.main()
+        out.mkdir(parents=True)
+        owner = out / "owner.json"
+        owner.write_text(json.dumps(dict(session="other", launch="x", heartbeat=time.time())))
+        with self.assertRaisesRegex(SystemExit, "REFUSED: another session is running"):
+            run()
+        self.assertEqual((calls, [path.name for path in out.iterdir()]), ([], ["owner.json"]))
+        owner.unlink()
+        run()
+        self.assertTrue(json.loads(owner.read_text())["released"])
+        run()  # Finished: no database, no tokenizer.
+        self.assertEqual([call[6] for call in calls], ["488639f", None])
+        self.assertEqual([calls[0][i] for i in (0, 2, 3, 7, 8, 9, 10)], [
+            "runs/m2-data-seed42/filter/sft_train_filtered.jsonl", (6697, 942), "data", "runs/m7-m32-joint-seed42/" + "a" * 12,
+            dict(commit="a" * 40), "runs/m7-m32-data-seed42/47afcf1b0b26/sft_schema.jsonl",
+            "121257cc6ea430f2b19754c5568dfc9cea2c25b6bf8047e2da877c3b4b4e3ddd"])
 
 
 if __name__ == "__main__":

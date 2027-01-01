@@ -96,7 +96,13 @@ CONTROL_SEEDS = (SEED, 43, 44)  # T97-S: the control is repeated, no screen is.
 # The final recipe (T100): its two arms differ in this value only.
 FINAL = {"final-jepa": CONTROL["lambda_jepa"], "final-nojepa": 0}
 FINAL_FACTORS = ("cosine", "epoch2", "schema", "trace", "len3072", "chat")
-OWN_DATA = {"schema", "trace", "len3072"}  # Each has its own training rows; no file holds two of them.
+OWN_DATA = {"schema", "trace", "len3072"}  # Each has its own training rows; together they need a file of JOINT_DATA.
+# Built by scripts/build_screen_data.py --joint. None: not built and checked yet, so the set is refused.
+JOINT_DATA = {
+    frozenset({"schema", "len3072"}): dict(sft_data=None, sft_sha256=None, expected_rows=None),
+    # max_new_tokens: output_cap of this file in report.json.
+    frozenset({"schema", "len3072", "trace"}): dict(sft_data=None, sft_sha256=None, expected_rows=None, max_new_tokens=None),
+}
 RECIPE = Path(__file__).with_name("final_recipe.json")
 CPU_RECIPE = dict(state="frozen", factors=["cosine", "chat"], sha256="cpu-check")  # Tests the flow; chooses nothing.
 
@@ -130,18 +136,23 @@ def final_config(name: str, seed: int, recipe: Dict[str, object]) -> Dict[str, o
     refused = [factor for factor in factors if factor not in FINAL_FACTORS]
     if refused or not factors or len(set(factors)) != len(factors):
         raise SystemExit(f"Refusing {name}: {factors} must be one or more different names of {FINAL_FACTORS}.")
-    if len(OWN_DATA & set(factors)) > 1:
-        raise SystemExit(f"Refusing {name}: a joint data file for {sorted(OWN_DATA & set(factors))} is missing.")
+    own = OWN_DATA & set(factors)
+    joint: Dict[str, object] = JOINT_DATA.get(frozenset(own), {})
+    if len(own) > 1 and not joint:
+        raise SystemExit(f"Refusing {name}: a joint data file for {sorted(own)} is missing.")
+    if None in joint.values():
+        raise SystemExit(f"Refusing {name}: the joint data file for {sorted(own)} is not pinned yet. Nothing was written "
+                         "or trained. Build it, then fill in JOINT_DATA in run_screen.py.")
     if "epoch2" in factors and "cosine" not in factors:
         raise SystemExit(f"Refusing {name}: epoch2 without cosine has no rule for one fresh run.")
     changes: Dict[str, object] = {}
     for factor in factors:
         for key, value in FACTORS[factor].items():
-            if key in ("start_from", "max_steps", "warmup_steps"):
+            if key in joint or key in ("start_from", "max_steps", "warmup_steps"):
                 continue  # Set below for the combination.
             if changes.setdefault(key, value) != value:
                 raise SystemExit(f"Refusing {name}: two factors of {factors} set {key} to different values.")
-    config = {**CONTROL, **changes, "seed": seed, "lambda_jepa": FINAL[name],
+    config = {**CONTROL, **changes, **joint, "seed": seed, "lambda_jepa": FINAL[name],
               "factors": factors, "recipe_sha256": recipe["sha256"]}
     # M34: epoch2 with cosine is one fresh run of two epochs; one decay to the last step, warm-up 5 % of the steps.
     config["max_steps"] = math.ceil(config["expected_rows"] / config["accumulation"]) * (2 if "epoch2" in factors else 1)
