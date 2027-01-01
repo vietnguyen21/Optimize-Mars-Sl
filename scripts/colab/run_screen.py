@@ -20,11 +20,16 @@ final-jepa and final-nojepa train the final recipe with and without the JEPA los
 named in final_recipe.json; both names refuse to run until the state in that file is "frozen".
 Outputs: <drive-root>/runs/m3-final-<jepa|nojepa>-seed<seed>/ and runs/m5-eval-final-<jepa|nojepa>-seed<seed>/.
 
+--split cal_b or bird_dev evaluates a finished final run (cal_b also the finished control, seed 42) on that split and
+trains nothing. The training and the cal-A 662 evaluation must be finished, with the same commit and configuration.
+BIRD-dev runs through the S5.4 cell of Notebook 05. Outputs: <split>/<schema mode>/ in the evaluation folder of the run.
+
 Example:
   python scripts/colab/run_screen.py --screen check20
   python scripts/colab/run_screen.py --screen control
   python scripts/colab/run_screen.py --screen control --seed 43
   python scripts/colab/run_screen.py --screen final-jepa --seed 43
+  python scripts/colab/run_screen.py --screen final-jepa --seed 43 --split bird_dev
   python scripts/colab/run_screen.py --screen cosine --cpu-check   # same flow, tiny random model, no Drive or GPU
 """
 
@@ -45,8 +50,8 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from scripts.colab.run_stage import (DEFAULT_DRIVE_ROOT, DEFAULT_GENERATOR, LOCAL_DB_DIR,  # noqa: E402
-                                     code_provenance, ensure_drive, has_checkpoint)
+from scripts.colab.run_stage import (DEFAULT_DRIVE_ROOT, DEFAULT_GENERATOR, LOCAL_BIRD_ROOT, LOCAL_DB_DIR,  # noqa: E402
+                                     build_env, code_provenance, ensure_drive, has_checkpoint, parse_overrides)
 from src.training.checkpoint_sync import digest, verify  # noqa: E402
 from src.training.run_owner import check_owner, owned  # noqa: E402
 
@@ -103,6 +108,20 @@ JOINT_DATA = {
     # max_new_tokens: output_cap of this file in report.json.
     frozenset({"schema", "len3072", "trace"}): dict(sft_data=None, sft_sha256=None, expected_rows=None, max_new_tokens=None),
 }
+# What an evaluation after cal-A changes in the configuration of its run; data_sha256 as in data/manifest.json.
+SPLITS = {
+    "cal_b": dict(split="cal_b", sprime_file="runs/m1-grounding-seed42-r2/export/s_prime_cal_b.jsonl",
+                  sprime_sha256="1c2b2294557824a85a0424b642c41d944c126bdf1460a13d05283dbfeab498e0",
+                  data_file="data/cal_b.jsonl", data_sha256="8c2a175513ca4e14b8e1ffeaa76a53b08274230b20f5809d1c29612f63b067d6"),
+    "bird_dev": dict(split="bird_dev", sprime_file="runs/m1-grounding-seed42-r2/export/s_prime_test.jsonl",
+                     sprime_sha256="c2709f0e4d2e88379a4cddb392851eb38ee2bb6e58641d2f94902fb66a8fcab5",
+                     data_file="data/test.jsonl", data_sha256="c95d7c38b797fdfa2b5658f294710a888963d1d132c8abaa5a12de3b61736bff"),
+}
+# Variable of the S5.4 cell of Notebook 05 -> the evaluation option it carries.
+S54_OPTIONS = {"S54_RUN_DIR": "--run-dir", "S54_BASELINE": "--baseline", "S54_SCHEMA_MODE": "--schema-mode",
+               "S54_MAX_PROMPT_LENGTH": "--max-prompt-length", "S54_MAX_NEW_TOKENS": "--max-new-tokens",
+               "SPRIME_FILE": "--sprime-file", "GENERATOR_CHECKPOINT": "--checkpoint", "DATA_DIR": "--data-dir",
+               "TRAINING_DATA_PATHS": "--train-data", "PROMPT_FORMAT": "--prompt-format", "SEED": "--seed"}
 RECIPE = Path(__file__).with_name("final_recipe.json")
 CPU_RECIPE = dict(state="frozen", factors=["cosine", "chat"], sha256="cpu-check")  # Tests the flow; chooses nothing.
 
@@ -173,6 +192,14 @@ def screen_config(name: str, seed: int = SEED, recipe: Optional[Dict[str, object
     return config
 
 
+def split_config(name: str, config: Dict[str, object], split: str) -> Dict[str, object]:
+    """The configuration of a run, evaluated on another split."""
+    if name not in FINAL and (name, config["seed"], split) != ("control", SEED, "cal_b"):
+        raise SystemExit(f"Refusing {name} with seed {config['seed']} on {split}: only the final recipe is evaluated there, "
+                         f"and the control with seed {SEED} on cal_b.")
+    return {**config, **SPLITS[split]}
+
+
 def run_name(name: str, seed: object) -> str:
     return f"{name if name in FINAL else f'm32-{name}'}-seed{seed}"
 
@@ -202,12 +229,14 @@ def training_env(config: Dict[str, object], root: Path) -> Dict[str, str]:
 
 def evaluation_args(name: str, config: Dict[str, object], root: Path, checkpoint: Path) -> List[str]:
     sprime = ["--sprime-file", str(root / str(config["sprime_file"]))] if config["schema_mode"] != "gold_tables" else []
+    overlap = ["--train-data", str(root / "data" / "train.jsonl")] if config["split"] in SPLITS else []
     return ["--run-dir", str(evaluation_dir(root, name, config["seed"])), "--baseline", "b4",
             "--split", str(config["split"]), "--checkpoint", str(checkpoint),
             "--schema-mode", str(config["schema_mode"]), *sprime,
             "--data-dir", str(root / "data"), "--prompt-format", str(config["prompt_format"]),
             "--seed", str(config["seed"]), "--base-weights", str(config["base_weights"]),
-            "--max-prompt-length", str(config["max_prompt_length"]), "--max-new-tokens", str(config["max_new_tokens"])]
+            "--max-prompt-length", str(config["max_prompt_length"]), "--max-new-tokens", str(config["max_new_tokens"]),
+            *overlap]
 
 
 def launch_record(name: str, config: Dict[str, object], provenance: Dict[str, object]) -> Dict[str, object]:
@@ -397,6 +426,34 @@ def run_screen(name: str, config: Dict[str, object], root: Path, provenance: Dic
                                  "read the executed notebook.")
         results = evaluate_checkpoint(name, config, root, checkpoint, evaluate)
     print(f"SCREEN_DONE {name} {results}", flush=True)
+    return results
+
+
+def check_cal_a(name: str, config: Dict[str, object], root: Path, provenance: Dict[str, object]) -> Path:
+    """Final checkpoint of a run that finished its training and cal-A 662 with this code and configuration. Only reads."""
+    checkpoint, results = finished_checkpoint(training_dir(root, name, config["seed"]), config["max_steps"]), results_dir(name, config, root)
+    meta = readable_json(results / "meta.json") if evaluation_finished(results) else None
+    if checkpoint is None or meta is None or not (root / "runs" / train_run_id(name, config["seed"]) / "screen.json").exists():
+        raise SystemExit(f"Refusing {name}: its training or its cal-A 662 evaluation is not finished in {root}, or a file is "
+                         "damaged. Nothing was written. Run the same command without --split first.")
+    expected = {"commit": provenance["commit"], **{key: config[key] for key in (
+        "split", "seed", "prompt_format", "schema_mode", "max_prompt_length", "max_new_tokens")}}
+    changed = sorted(key for key in expected if meta.get(key) != expected[key])
+    if changed:
+        raise SystemExit(f"Refusing {name}: {results} was made with another {', '.join(changed)}. Nothing was written.")
+    return checkpoint
+
+
+def run_split(name: str, config: Dict[str, object], split: str, root: Path, provenance: Dict[str, object],
+              evaluate: Callable[[List[str]], None]) -> Path:
+    """Evaluates a finished run on a split after cal-A; config is that of the run itself. Trains nothing."""
+    target, checkpoint = split_config(name, config, split), check_cal_a(name, config, root, provenance)
+    with claim_run(root / "runs" / train_run_id(name, config["seed"]), launch_record(name, config, provenance),
+                   evaluation_dir(root, name, config["seed"])):
+        results = evaluate_checkpoint(name, target, root, checkpoint, evaluate)
+    if not evaluation_finished(results):  # A notebook that skipped its cell ends without an error.
+        raise SystemExit(f"The evaluation of {name} on {split} ended without complete results in {results}; read the output above.")
+    print(f"SPLIT_DONE {name} {split} {results}", flush=True)
     return results
 
 
@@ -652,9 +709,11 @@ def check_inputs(config: Dict[str, object], root: Path) -> None:
     if torch.__version__ != config["torch"] or not torch.cuda.is_available():
         raise SystemExit(f"Wrong runtime: torch {torch.__version__}, CUDA {torch.cuda.is_available()}; "
                          f"need torch {config['torch']} on a GPU (Colab runtime 2026.07).")
-    for key in ("sft", "sprime"):
-        path = root / str(config["sft_data" if key == "sft" else "sprime_file"])
-        if digest(path) != config[f"{key}_sha256"]:
+    for file, sha in (("sft_data", "sft_sha256"), ("sprime_file", "sprime_sha256"), ("data_file", "data_sha256")):
+        if file not in config:  # Only a split after cal-A names its data file; the evaluation checks that of cal-A.
+            continue
+        path = root / str(config[file])
+        if digest(path) != config[sha]:
             raise SystemExit(f"{path} differs from the frozen sha256; stop and report.")
 
 
@@ -662,10 +721,10 @@ def checked_run(command: List[str], **options) -> None:
     subprocess.run(command, check=True, **options)
 
 
-def colab_train(root: Path, run: Callable[..., None] = checked_run) -> Callable[..., None]:
+def colab_train(root: Path, run: Callable[..., None] = checked_run, stage: str = "sft") -> Callable[..., None]:
     def train(run_id: str, env: Dict[str, str], stop: Optional[Callable[[], bool]] = None) -> None:
         pairs = [arg for key, value in env.items() for arg in ("--set", f"{key}={value}")]
-        command = [sys.executable, str(REPO / "scripts" / "colab" / "run_stage.py"), "--stage", "sft",
+        command = [sys.executable, str(REPO / "scripts" / "colab" / "run_stage.py"), "--stage", stage,
                    "--run-id", run_id, "--drive-root", str(root), *pairs]
         if stop:
             run_and_kill(command, stop)
@@ -686,6 +745,17 @@ def colab_evaluate(args: List[str]) -> None:
     env = installed_env(args[1])
     subprocess.run([sys.executable, str(REPO / "scripts" / "eval_generator_only.py"), *args, "--db-dir", LOCAL_DB_DIR],
                    check=True, cwd=str(REPO), env=env)
+
+
+def colab_evaluate_dev(root: Path, run: Callable[..., None] = checked_run) -> Callable[[List[str]], None]:
+    """BIRD-dev through the S5.4 cell of Notebook 05 (QUC s7); only that cell opens the gate of the evaluation."""
+    def evaluate(args: List[str]) -> None:
+        options = dict(zip(args[::2], args[1::2]))
+        # The last three are explicit, so the shell cannot add V1 or V0-F or move the descriptions.
+        env = {**{key: options[flag] for key, flag in S54_OPTIONS.items()}, "RUN_S54_BIRD_DEV": "1", "RUN_S54_V1": "0",
+               "RUN_S54_V0F": "0", "S54_BIRD_ROOT": LOCAL_BIRD_ROOT}
+        colab_train(root, run, "evaluation")(Path(options["--run-dir"]).name, env)
+    return evaluate
 
 
 def colab_call(function: str, root: str, *args: str) -> None:
@@ -756,8 +826,28 @@ def tiny_train_process(root: str, run_id: str, env: str, hang: str) -> None:
     tiny_train(Path(root), run_id, settings, wrap)
 
 
-def cpu_check(name: str, seed: int = SEED) -> None:
-    """The real flow, trainer and evaluation on a tiny model, with one cut in training and one in evaluation."""
+def s54_command(command: List[str]) -> tuple:
+    """(command, environment) that Notebook 05 starts for this run_stage command. Runs the cell; starts nothing."""
+    import types
+    from unittest.mock import patch
+    options = list(zip(command, command[1:]))
+    pairs = [value for flag, value in options if flag == "--set"]
+    env = build_env("evaluation", dict(options)["--drive-root"], dict(options)["--run-id"], parse_overrides(pairs), False)
+    cells = json.loads((REPO / "notebooks" / "05_end_to_end_evaluation.ipynb").read_text(encoding="utf-8"))["cells"]
+    source = "".join(next(cell for cell in cells if cell.get("id") == "05-cell-s54-birddev")["source"])
+    started = []
+    with patch.dict(os.environ, env, clear=True), \
+            patch("subprocess.run", lambda command, **options: started.append((command, options["env"]))):
+        exec(source, dict(os=os, sys=sys, Path=Path, REPO_DIR=REPO, SMOKE=False, SEED=int(env["SEED"]),
+                          paths=types.SimpleNamespace(data_dir=Path(env["KAGGLE_DATA_DIR"]))))
+    (result,) = started
+    return result
+
+
+def cpu_check(name: str, seed: int = SEED, split: Optional[str] = None) -> None:
+    """The real flow, trainer and evaluation on a tiny model, with one cut in training and one in evaluation.
+
+    With a split: the run is finished without a cut, then its evaluation on the split is cut once."""
     import sqlite3
     import types
     from unittest.mock import patch
@@ -767,7 +857,8 @@ def cpu_check(name: str, seed: int = SEED) -> None:
         sys.modules["resource"] = types.ModuleType("resource")
     from scripts.eval_generator_only import parse_args, run_eval_generator_only
     from src.evaluation import generator_only
-    cuts = {"train", "evaluate"} if name in FACTORS or name in FINAL else {"evaluate"} if name in DIAGNOSTICS else set()
+    cuts = ({"evaluate"} if split or name in DIAGNOSTICS else {"train", "evaluate"} if name in FACTORS or name in FINAL
+            else set())
 
     def cut_once(part: str, call: Callable, at: int) -> Callable:
         calls = []
@@ -795,10 +886,17 @@ def cpu_check(name: str, seed: int = SEED) -> None:
                                                       args.prompt_format, args.max_prompt_length, args.max_new_tokens)
         data = root / "data" / "retrieval_dev.jsonl"
         with patch.multiple(generator_only, CAL_A_SIZE=size, CAL_A_SHA256=generator_only.sha256_file(data)):
-            run_eval_generator_only(args, generate_fn=cut_once("evaluate", generate, 3), tokenizer=tokenizer)
+            run_eval_generator_only(args, generate_fn=cut_once("evaluate", generate, 3), tokenizer=tokenizer,
+                                    expected_bird_dev_n=size, expected_bird_dev_dbs=1, expected_cal_b_n=size)
+
+    def notebook05(command: List[str], **options) -> None:
+        started, env = s54_command(command)
+        with patch.dict(os.environ, env):
+            evaluate(started[2:])
 
     config = tiny_config(screen_config(name, seed, CPU_RECIPE))
     size = 662 if name in DIAGNOSTICS else 4  # The cal-A 300 sample is defined on the full file only.
+    stems = {"retrieval_dev": "s_prime.jsonl", **{Path(s["data_file"]).stem: s["sprime_file"] for s in SPLITS.values()}}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "data").mkdir()
@@ -809,9 +907,12 @@ def cpu_check(name: str, seed: int = SEED) -> None:
         row = dict(db_id="tiny", evidence="", schema="CREATE TABLE t(x);", SQL="SELECT COUNT(*) FROM t")
         for path, rows in {
             root / "sft.jsonl": [dict(row, question=f"Train {i}?") for i in range(8)],
-            root / "data" / "retrieval_dev.jsonl": [dict(row, question=f"Test {i}?") for i in range(size)],
-            root / "s_prime.jsonl": [dict(question_id=f"retrieval_dev:{i}", db_id="tiny", tables=["t"]) for i in range(size)],
+            root / "data" / "train.jsonl": [dict(row, question=f"Train {i}?") for i in range(8)],
+            **{root / "data" / f"{stem}.jsonl": [dict(row, question=f"Test {i}?") for i in range(size)] for stem in stems},
+            **{root / file: [dict(question_id=f"{stem}:{i}", db_id="tiny", tables=["t"]) for i in range(size)]
+               for stem, file in stems.items()},
         }.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
         with patch.dict(CONTROL, max_steps=4), patch.dict(os.environ, CHECKPOINT_SYNC_ENABLED="0"):
             if name == "check20":
@@ -835,35 +936,47 @@ def cpu_check(name: str, seed: int = SEED) -> None:
                 run_screen("control", tiny_config(screen_config("control")) | {"max_steps": 4}, root,
                            code_provenance(), train, lambda argv: None)
                 cuts = kept
+            if split:
+                kept, cuts = cuts, set()
+                run_screen(name, config, root, code_provenance(), train, evaluate)
+                cuts = kept
             for _ in range(3):
                 try:
-                    results = (run_diagnostic(name, config, root, code_provenance(), evaluate) if name in DIAGNOSTICS
+                    results = (run_split(name, config, split, root, code_provenance(),
+                                         colab_evaluate_dev(root, notebook05) if split == "bird_dev" else evaluate) if split
+                               else run_diagnostic(name, config, root, code_provenance(), evaluate) if name in DIAGNOSTICS
                                else run_screen(name, config, root, code_provenance(), train, evaluate))
                 except SimulatedCut as cut:
                     print(f"CPU_CHECK simulated cut in {cut}; same command again", flush=True)
             meta = json.loads((results / "meta.json").read_text(encoding="utf-8"))
         assert not cuts, f"no cut happened in {cuts}"
         assert len((results / "predictions.jsonl").read_text(encoding="utf-8").splitlines()) == min(size, 300)
-        print(f"CPU_CHECK_OK {name} {Path(meta['checkpoint']).name} (tiny random model: not a result)", flush=True)
+        assert meta["split"] == (split or config["split"])
+        print(f"CPU_CHECK_OK {name}{f' {split}' if split else ''} {Path(meta['checkpoint']).name} (tiny random model: not a result)", flush=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--screen", required=True, choices=[*RUNS, *FINAL], help="a screen, or one of the names above")
     parser.add_argument("--seed", type=int, default=SEED, help="43 or 44: the control and the final recipe only")
+    parser.add_argument("--split", choices=list(SPLITS), help="evaluate a finished run on this split instead; trains nothing")
     parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
     parser.add_argument("--cpu-check", action="store_true", help="tiny model in a temporary folder; writes nothing to Drive")
     args = parser.parse_args()
     config = screen_config(args.screen, args.seed, CPU_RECIPE if args.cpu_check else None)
+    inputs = split_config(args.screen, config, args.split) if args.split else config
     if args.cpu_check:
-        cpu_check(args.screen, args.seed)
+        cpu_check(args.screen, args.seed, args.split)
         return
     ensure_drive(args.drive_root)
     root, provenance = Path(args.drive_root), code_provenance()
     if provenance["dirty"]:
         raise SystemExit("Refusing a dirty working tree: a screen must be traceable to a commit.")
-    check_inputs(config, root)
-    if args.screen == "check20":
+    check_inputs(inputs, root)
+    if args.split:
+        run_split(args.screen, config, args.split, root, provenance,
+                  colab_evaluate_dev(root) if args.split == "bird_dev" else colab_evaluate)
+    elif args.screen == "check20":
         run_check20(config, root, provenance, colab_train(root))
     elif args.screen == "mem3072":
         import torch
