@@ -1,8 +1,10 @@
 """T105 phase B: run_spider.py on a simulated Drive with synthetic questions, a lexical retriever and a fake generator."""
+import ast
 import contextlib
 import hashlib
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +22,7 @@ import torch
 from scripts import eval_retrieval, export_s_prime, prepare_spider
 from scripts.colab import run_spider as rs
 from src.training import environment, run_owner
+from tests import test_m32_notebook as t97
 from tests import test_spider
 from tests.test_screens import tree
 
@@ -34,6 +37,8 @@ RUNTIME = dict(python=rs.platform.python_version(), torch=str(torch.__version__)
 STEPS = [("export_s_prime.py", "spider_test"), ("export_s_prime.py", "spider_smoke"),
          ("eval_retrieval.py", "spider_test"), ("eval_retrieval.py", "spider_smoke"), ("count_prompts", None),
          ("b4", "spider_smoke"), ("b1", "spider_smoke"), ("b4", "spider_test"), ("b1", "spider_test"), ("score_arms", None)]
+
+NOTEBOOK = t97.NOTEBOOK.parent / "M32_TINH_SPIDER.ipynb"
 
 
 class Cut(Exception):
@@ -447,6 +452,133 @@ class ColabTests(unittest.TestCase):
             with patch.object(rs, "code_provenance", lambda: PROVENANCE):
                 rs.main()
             started.assert_called_once()
+
+
+class NotebookTests(t97.NotebookHarness):
+    """M32_TINH_SPIDER.ipynb with a fake run_spider.py, through the harness of the T97 test."""
+    notebook, plan = NOTEBOOK, dict(spider=["SPIDER_STEP scores\nSPIDER_DONE scores.json", 0])
+    code = {"scripts/colab/run_spider.py": t97.FAKE_RUNNER.replace("sys.argv[-1]", '"spider"')}
+    pinned = re.search(r"^COMMIT = '(\w+)'", t97.code_cells(NOTEBOOK)[0], re.M)[1]
+
+    def run_all(self, *args, **kwargs):
+        with patch.object(t97, "COMMIT", self.pinned):  # The harness puts the commit of its own clone there.
+            return super().run_all(*args, **kwargs)
+
+    def save(self, n=2147):
+        """Result files with numbers that differ between the arms."""
+        runs = self.root / "runs"
+        for arm, correct in (("b4", 1500), ("b1", 1400)):
+            for split, size in (("spider_smoke", 20), ("spider_test", n)):
+                folder = runs / f"m7-spider-{arm}-seed42" / split / "sprime"
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "predictions.jsonl").write_text("".join(json.dumps(dict(
+                    ex=i < correct, exec_ok=i > 1, pred_sql="" if i == 0 else "SELECT 1", peak_vram_bytes=3 * 2**30)) + "\n" for i in range(size)))
+                (folder / "metrics.json").write_text(json.dumps(dict(n=size, ex=100.0 * min(correct, size) / size)))
+                (folder / "meta.json").write_text('{"gpu": "G-meta"}')
+            for stamp in "123":
+                (runs / f"m7-spider-{arm}-seed42" / f"launch-{stamp}.json").write_text("{}")
+        folder = runs / "m7-spider-sprime-seed42"
+        folder.mkdir(exist_ok=True)
+        entry = {arm: dict(correct=dict(ex=ex, exec_eval=ex + 10, mars_row=ex + 20), n_ex_differs_from_stored=0,
+                           pct={rule: 100.0 * (ex + more) / 2147 for rule, more in (("ex", 0), ("exec_eval", 10), ("mars_row", 20))})
+                 for arm, ex in (("b4", 1500), ("b1", 1400))}
+        for name, content in dict(
+                screen=dict(commit="c" * 40, runtime=dict(python="P", torch="T", colab_release="R")), scores=dict(n=2147, arms=entry),
+                prompt_lengths=dict(spider_test=dict(max=900, over_limit=7), spider_smoke=dict(max=800, over_limit=0)),
+                retrieval_metrics_spider_test=dict(n=2147, table_recall=0.91, column_recall=0.92, join_connected_rate=0.93),
+                retrieval_metrics_spider_smoke=dict(n=20, table_recall=0.81, column_recall=0.82, join_connected_rate=0.83)).items():
+            (folder / f"{name}.json").write_text(json.dumps(content))
+
+    def test_file(self):
+        raw = NOTEBOOK.read_text("utf-8")
+        notebook = json.loads(raw)
+        model = json.loads((NOTEBOOK.parent / "M32_THANH_CONTROL43.ipynb").read_text("utf-8"))
+        self.assertEqual({k: v for k, v in notebook.items() if k != "cells"}, {k: v for k, v in model.items() if k != "cells"})
+        for cell in notebook["cells"][1:]:
+            ast.parse("".join(cell["source"]))
+            self.assertEqual((cell["cell_type"], cell["outputs"], cell["execution_count"]), ("code", [], None))
+        self.assertEqual("".join(notebook["cells"][2]["source"]), "".join(model["cells"][2]["source"]))  # Fetches the code.
+        self.assertEqual(re.findall(r"\b[0-9a-f]{40}\b", raw), [self.pinned])
+        self.assertNotRegex(raw.lower(), r"bird.?dev|control|seed43|[\w.]+@[\w.]+|hf_|token =|secret|access")
+        text = "".join(notebook["cells"][0]["source"])
+        for part in ("T4", "2026.07", "một** tab", "ước tính", "5,6 giờ", "chưa đo thời gian", "Chỉ chạy **một lần**",
+                     "không chạy lại để lấy số đẹp hơn", "DỪNG", "HOÀN TẤT", rs.SPRIME_RUN, *rs.ARMS.values()):
+            self.assertIn(part, text)
+
+    def test_the_pinned_commit_holds_this_code(self):
+        def git(*args):
+            return subprocess.run(["git", "-C", str(rs.REPO), *args], capture_output=True, text=True)
+        if git("cat-file", "-e", self.pinned).returncode:
+            self.skipTest("the history of this clone does not hold the pinned commit")
+        self.assertEqual(git("merge-base", "--is-ancestor", self.pinned, "HEAD").returncode, 0)
+        changed = git("diff", "--name-only", self.pinned, "HEAD", "--", "scripts", "src", "requirements")
+        self.assertEqual((changed.returncode, changed.stdout), (0, ""))
+
+    def test_report_on_success(self):
+        self.save()
+        passed, output = self.run_all()
+        self.assertEqual((passed, self.calls(), self.drive.flushed), (4, [""], 1), output)
+        for line in ("Run id: m7-spider-sprime-seed42, m7-spider-b4-seed42, m7-spider-b1-seed42",
+                     "Runtime và GPU: R, Python P, torch T, G-meta", "Commit: " + "c" * 40,
+                     "S' của bộ test: đủ bảng 0.91, đủ cột 0.92, nối được 0.93, 2147 câu; prompt dài nhất 900 token, quá 2.048 token: 7 câu",
+                     "S' của 20 câu dev: đủ bảng 0.81", "chạy thử 20 câu dev: 18 câu chạy được, 1 câu rỗng / 20",
+                     "bộ test: 2145 câu chạy được, 1 câu rỗng / 2147", "bộ nhớ GPU cao nhất: 3.00 GiB", "chạy lại 2 lần",
+                     "Người chạy: (tự điền)", "số câu chấm lại khác lúc chạy: 0"):
+            self.assertIn(line, output)
+        b4, b1 = output[output.index("B4 (đã train"):].split("Mô hình gốc, run id m7-spider-b1-seed42:")
+        for part, ex in ((b4, 1500), (b1, 1400)):
+            self.assertIn(f"EX, tập hàng bằng nhau (quy tắc của đề tài): {ex} câu đúng / 2147 ({100 * ex / 2147:.2f}%)", part)
+            self.assertIn(f"không phải test-suite accuracy: {ex + 10} câu đúng / 2147", part)
+            self.assertIn(f"script công khai của MARS-SQL: {ex + 20} câu đúng / 2147", part)
+        self.assertTrue(output.rstrip().endswith("rồi đóng tab được."))
+        self.assertNotIn("DỪNG", output)
+
+    def test_missing_answers_give_no_report(self):
+        for name in ("predictions", "metrics", "scores"):
+            self.save()
+            folder = self.root / "runs" / ("m7-spider-sprime-seed42" if name == "scores" else "m7-spider-b1-seed42/spider_test/sprime")
+            path = next(folder.glob(f"{name}.json*"))
+            path.write_bytes(path.read_bytes()[:-60])
+            passed, output = self.run_all()
+            self.assertEqual((passed, self.drive.flushed), (3, 0))
+            self.assertStopped(output, "không khớp hoặc thiếu câu.*gửi Leader")
+            self.assertNotIn("Người chạy", output)
+
+    def test_wrong_machine_stops_first(self):
+        for wrong in (dict(torch="2.9.0+cu126"), dict(python="3.13.1"), dict(gpu="Tesla P100"), dict(gpu="")):
+            passed, output = self.run_all(**wrong)
+            self.assertEqual((passed, self.drive.mounted, self.repo.exists(), self.calls()), (0, 0, False, []))
+            self.assertStopped(output, "2026.07|T4")
+
+    def test_failures_stop_without_a_report(self):
+        refused = "REFUSED: another session is running x (last heartbeat 4 min ago). If it was cut, wait 17 minutes and run"
+        for answer, pattern in (([str(rs.stop("smoke of b4: 20 rows, 6 empty, 14 executing.")), 1], "Không Run all lại.*gửi Leader.*6 empty"),
+                                (["Traceback", 1], "không chạy xong .*gửi Leader"), (["nothing", 0], "không chạy xong"),
+                                (["SPIDER_DONE x", 1], "không chạy xong"), ([refused, 1], "chờ 17 phút, rồi Run all lại"),
+                                (["x.OwnershipLost: STOPPED: a newer launch now runs x.", 1], "chờ 20 phút, rồi Run all lại"),
+                                ([str(rs.drive_unreadable(Path("c"), OSError(5, "x"))), 1], "vì Drive không đọc được")):
+            with self.subTest(answer):
+                passed, output = self.run_all(dict(spider=answer))
+                self.assertEqual((passed, self.drive.flushed), (2, 0))
+                self.assertStopped(output, pattern)
+                self.assertNotIn("Người chạy", output)
+        for start in (1, 2, 3):  # After a failure no cell can be started by hand.
+            self.namespace["PASSED"].clear()
+            passed, output = self.run_all(start=start)
+            self.assertEqual(passed, 0)
+            self.assertStopped(output, "ô phía trên chưa đạt")
+
+    def test_progress_names_the_step_and_the_answers(self):
+        self.save()
+        self.run_all()
+        partial = self.root / "runs" / "m7-spider-b4-seed42" / "spider_test" / "sprime" / "generations.partial.jsonl"
+        partial.write_text('{"a": 1}\n{"a": 2}\n{"a"')
+        waits, ticks, out = [], iter([False, True]), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.namespace["watch"](["SPIDER_STEP b4 on spider_test\n", "[generator_only] 25/2147\n"],
+                                    types.SimpleNamespace(wait=lambda seconds: waits.append(seconds) or next(ticks)))
+        self.assertEqual(waits, [120, 120])
+        self.assertIn("bước: b4 on spider_test | B4: thử 0/20, test 2/2147 câu | mô hình gốc: thử 0/20, test 0/2147 câu", out.getvalue())
 
 
 if __name__ == "__main__":
