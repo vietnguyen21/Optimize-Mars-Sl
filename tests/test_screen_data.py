@@ -390,8 +390,7 @@ class JointWorld(World):
         # A description longer than an outline: row 57 then still fits with its outline, without descriptions.
         (self.folder / "Person.csv").write_text(HEAD + "name,,\"full, name" + " of the person" * 10 + "\"\n", encoding="utf-8")
         self.sft = self.root / "sft.jsonl"
-        self.v2 = screen_data.Lengths(WordTokenizer())
-        self.lengths = screen_data.Lengths(WordTokenizer(), ("v2", "v2chat"))  # Here the chat prompt is the longer one.
+        self.lengths = screen_data.Lengths(WordTokenizer())
         self.write()
 
     def row(self, line, words=0, gold="SELECT name FROM person WHERE city = 'New York'", db_id="shop"):
@@ -471,23 +470,6 @@ class TestJoint(JointWorld):
                          (58, 2, 56, longest, screen_data.output_cap(longest)))
         self.assertEqual(report["candidates_without_outline"], dict(unparsable=1, unresolved=1))
 
-    def test_both_prompt_formats_fit(self):
-        extra = self.lengths(self.rows[0])[0] - self.v2(self.rows[0])[0]
-        self.assertGreater(extra, 0)
-        full, _, names = self.sizes(self.row(0))
-        # Exactly 3,072 tokens as v2: row 60 with all parts, row 61 without values and descriptions.
-        self.write(self.row(60, 3072 - full + extra), self.row(61, 3072 - names + extra))
-        self.assertEqual([self.sizes(self.rows[line])[step] - extra for line, step in ((60, 0), (61, 2))], [3072, 3072])
-        files = self.joint(expected=(56, 6))["files"]
-        plain, trace = self.read(self.PLAIN), self.read(self.TRACE)
-        self.assertEqual(("example: [" in plain[60]["schema"], "full, name" in plain[60]["schema"]), (False, True))
-        self.assertNotIn(61, plain)
-        for name, rows in ((self.PLAIN, plain), (self.TRACE, trace)):
-            longest = {key: max(screen_data.Lengths(WordTokenizer(), (key,))(row)[0] for row in rows.values()) for key in ("v2", "v2chat")}
-            self.assertEqual(files[name]["longest_example_by_format"], longest)
-            self.assertEqual(max(longest.values()), files[name]["longest_example"])
-            self.assertLessEqual(max(longest.values()), 3072)
-
     def test_the_trainer_keeps_every_row_in_both_formats(self):
         try:
             import torch  # noqa: F401
@@ -495,6 +477,10 @@ class TestJoint(JointWorld):
             self.skipTest("PyTorch not installed")
         from src.training.train_sft_generator import run_sft_training
         files = self.joint()["files"]
+        row = self.read(self.PLAIN)[56]  # At the limit as v2 and over it as v2chat: the trainer limits the v2 text only.
+        chat = screen_data.CompletionOnlyDataCollator(WordTokenizer(), max_length=10 ** 9, prompt_format="v2chat").encode_example(row)
+        self.assertEqual(self.lengths(row)[0], 3072)
+        self.assertGreater(len(chat["input_ids"]), 3072)
         model = types.SimpleNamespace(config=types.SimpleNamespace(hidden_size=8), parameters=lambda: [])
         for name, item in files.items():
             for prompt_format in ("v2", "v2chat"):
@@ -507,7 +493,7 @@ class TestJoint(JointWorld):
 
     def test_rows_of_the_schema_screen_keep_their_text(self):
         # With this limit the control keeps row 56 too; with its outline that row loses the values.
-        limit = self.v2(self.rows[56])[0]
+        limit = self.lengths(self.rows[56])[0]
         with patch.object(screen_data, "CONTROL_TOKENS", limit):
             files = self.joint(expected=(57, 3))["files"]
         screen, plain, trace = self.read(screen_data.SCHEMA_FILE, "screens"), self.read(self.PLAIN), self.read(self.TRACE)
