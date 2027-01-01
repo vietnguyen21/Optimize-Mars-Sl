@@ -53,6 +53,27 @@ def load_verified_s2(source):
     return rows, digest
 
 
+def with_sft_schema(s2_rows, sft_path):
+    """(S2 rows with the schema text of the same row of an SFT file, question ids without such a row).
+
+    Only the field schema is copied: the outline and the answer of the SFT file come from gold."""
+    texts = {}
+    for row in read_jsonl(sft_path):
+        question_id = row["question_id"].replace("sft_train:", "grpo_train:", 1)
+        if question_id in texts or not row.get("schema"):
+            raise ValueError(f"{sft_path}: duplicate row or row without schema: {row['question_id']!r}")
+        texts[question_id] = tuple(row.get(key) or "" for key in ("db_id", "question", "evidence")), row["schema"]
+    out, missing = [], set()
+    for row in s2_rows:
+        same_row, schema = texts.get(row["question_id"], (None, None))
+        if same_row is None:
+            missing.add(row["question_id"])
+        elif same_row != tuple(row.get(key) or "" for key in ("db_id", "question", "evidence")):
+            raise ValueError(f"{sft_path}: another question under the number of {row['question_id']!r}")
+        out.append(row if same_row is None else dict(row, schema=schema))
+    return out, frozenset(missing)
+
+
 def apply_pass_at_4(s2_rows, signal_path):
     known_ids = {row["question_id"] for row in s2_rows}
     decisions = {}

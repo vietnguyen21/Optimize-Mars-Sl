@@ -651,6 +651,12 @@ def run_grpo_training(data_path="data/mini/mini_bird.jsonl", db_dir="data/mini",
     if gold_cache is not None:
         gold_cache.validate_db_versions(db_dir)
         rows = gold_cache.select_training_rows(rows)
+    sft_data = os.environ.get("S4_SFT_DATA")  # Not a kwarg, for the same reason as PROMPT_FORMAT.
+    if sft_data:
+        from src.training.s4_data import with_sft_schema
+        rows, missing = with_sft_schema(rows, sft_data)
+        if missing:
+            raise ValueError(f"{len(missing)} GRPO rows have no row in {sft_data}")
     for db_id in {row['db_id'] for row in rows}:
         resolve_db(db_dir, db_id)
     resume = _resolve_resume(kwargs.get("resume_from_checkpoint", kwargs.get("resume")), output_dir)
@@ -680,6 +686,8 @@ def run_grpo_training(data_path="data/mini/mini_bird.jsonl", db_dir="data/mini",
     if gold_cache is not None:
         contract["gold_cache_sha256"] = gold_cache.fingerprint
         contract["approved_s2_sha256"] = gold_cache.manifest["source_sha256"]
+    if sft_data:
+        contract["sft_data_sha256"] = dataset_fingerprint(sft_data)
     logger = ExperimentLogger(output_dir, dict(stage="grpo", mode="train", **contract, checkpoint_interval=save_steps))
     step, first_epoch, first_index = 0, 0, 0
     gold_monitor = GoldExecutionMonitor()
