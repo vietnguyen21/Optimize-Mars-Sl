@@ -89,6 +89,9 @@ class EvaluationCase(SpiderCase):
         for name in [n for n in sys.modules if n in ("resource", "scripts.eval_generator_only", "scripts.score_spider")
                      or n.split(".")[:2] == ["src", "evaluation"]]:
             del sys.modules[name]
+        import scripts
+        for name in ("eval_generator_only", "score_spider"):  # Else the next `from scripts import` finds the old module.
+            vars(scripts).pop(name, None)
 
 
 class TestPrepare(SpiderCase):
