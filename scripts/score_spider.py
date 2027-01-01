@@ -67,6 +67,7 @@ def execute_lenient(sql: str, db_path: Path) -> Tuple[bool, Any]:
     """execute_query_safely with undecodable bytes ignored, which that function cannot do."""
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=TIMEOUT_S)
     try:
+        conn.execute("PRAGMA query_only = ON")
         conn.text_factory = lambda raw: raw.decode(errors="ignore")
         deadline = time.monotonic() + TIMEOUT_S
         conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)

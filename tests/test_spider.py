@@ -233,11 +233,35 @@ class TestScorer(EvaluationCase):
             "write refused": ("DELETE FROM t", "SELECT a FROM t WHERE 0", (False, False, False)),
             "split operator": ("SELECT a FROM t WHERE a > = 2", "SELECT a FROM t WHERE a >= 2", (False, True, False)),
             "second statement": ("SELECT a FROM t; SELECT 1", "SELECT a FROM t", (False, True, False)),
+            "value counts inside a row": ("SELECT a, a FROM swap WHERE a = 1", "SELECT a, b FROM swap WHERE a = 1",
+                                          (False, False, False)),
+            "fewer distinct rows": ("SELECT a FROM swap WHERE a = 1", "SELECT a FROM swap", (False, False, False)),
+            "no rows against rows": ("SELECT a FROM t WHERE 0", "SELECT a FROM t", (False, False, False)),
+            "rows against no rows": ("SELECT a FROM t", "SELECT a FROM t WHERE 0", (False, False, False)),
             "undecodable text": ("SELECT s FROM raw", "SELECT 'a'", (False, True, False)),
         }
         for name, (pred, gold, expected) in cases.items():
             with self.subTest(name=name):
                 self.assertEqual(self.rules(pred, gold), expected)
+
+    def test_row_and_value_counts(self):
+        a, b = ("a",), ("b",)
+        for order in (False, True):  # Same length and same set, so only the counts tell them apart.
+            self.assertFalse(self.scorer.exec_eval_match([a, a, b], [a, b, b], order))
+            self.assertFalse(self.scorer.exec_eval_match([a, a, b], [a, b], order))
+        self.assertTrue(self.scorer.exec_eval_match([a, a, b], [b, a, a], False))
+        gold = [("a", "b"), ("x", "y")]
+        self.assertFalse(self.scorer.mars_row_match(gold, [a, b]))  # Both fit the first gold row only.
+        self.assertFalse(self.scorer.mars_row_match([(1, 2)], [(1, 1)]))
+        self.assertFalse(self.scorer.mars_row_match(gold, [a]))
+        self.assertTrue(self.scorer.mars_row_match(gold, [("y",), b]))
+
+    def test_the_lenient_connection_writes_nothing(self):
+        # The pragma refuses the copy; SQLite may still leave an empty file behind.
+        copy = self.root / "copy.sqlite"
+        ok, error = self.scorer.execute_lenient(f"VACUUM INTO '{copy.as_posix()}'", self.path)
+        self.assertEqual((ok, error), (False, "attempt to write a readonly database"))
+        self.assertEqual(copy.stat().st_size if copy.exists() else 0, 0)
 
     def test_distinct_inside_literals_names_and_comments_stays(self):
         for sql in ("SELECT 'a distinct; b''s distinct'", 'SELECT "distinct" FROM t', "SELECT [distinct], `distinct`",
