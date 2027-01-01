@@ -169,19 +169,19 @@ class TestNotebookCell(Base):
             cell_commands(rich)
 
 
-class TestRefusals(Base):
+class RunBase(Base):
     NAME = "final-jepa"
 
-    def finish(self, config, **meta):
+    def finish(self, config, code=CODE, **meta):
         """A finished training and cal-A 662 evaluation."""
         out = rs.training_dir(self.root, self.NAME)
         save_valid_checkpoint(out, 838)
         (out / "metrics.jsonl").write_text(json.dumps(dict(event="finished", optimizer_steps=838)) + "\n")
-        (out.parents[1] / "screen.json").write_text(json.dumps(rs.launch_record(self.NAME, config, CODE)))
+        (out.parents[1] / "screen.json").write_text(json.dumps(rs.launch_record(self.NAME, config, code)))
         results = rs.results_dir(self.NAME, config, self.root)
         write_results(results)
         (results / "meta.json").write_text(json.dumps(dict(
-            commit="c", **{k: config[k] for k in ("split", "seed", "prompt_format", "schema_mode", "max_prompt_length",
+            commit=code["commit"], **{k: config[k] for k in ("split", "seed", "prompt_format", "schema_mode", "max_prompt_length",
                                                   "max_new_tokens")}) | meta))
         return out, results
 
@@ -189,12 +189,52 @@ class TestRefusals(Base):
         with contextlib.redirect_stdout(io.StringIO()):
             return rs.run_split(self.NAME, config, split, self.root, dict(CODE, **code), evaluate)
 
-    def assertRefused(self, config, message, **code):
+    def assertRefused(self, config, message, splits=tuple(rs.SPLITS), **code):
         before = tree(self.root)
-        for split in rs.SPLITS:
+        for split in splits:
             with self.assertRaisesRegex(SystemExit, message):
                 self.run_split(config, split, **code)  # evaluate=None: a call would fail otherwise.
         self.assertEqual(tree(self.root), before)
+
+
+class TestStoredControl(RunBase):
+    NAME = "control"
+
+    def test_only_the_pinned_code_is_accepted_beside_the_current_one(self):
+        config = rs.screen_config("control")
+        folder = self.root / "runs" / "m5-eval-m32-control-seed42" / "cal_b" / "sprime"
+        for code in (rs.CONTROL_CODE, CODE):
+            out, _ = self.finish(config, code)
+            record = (out.parents[1] / "screen.json").read_bytes()
+            self.assertEqual(self.run_split(config, evaluate=lambda args: write_results(folder)), folder)
+            self.assertEqual((out.parents[1] / "screen.json").read_bytes(), record)
+            for path in folder.iterdir():
+                path.unlink()
+        for code, message in ((dict(rs.CONTROL_CODE, commit="0" * 40), "another commit"),
+                              (dict(rs.CONTROL_CODE, commit=rs.CONTROL_CODE["commit"][:7]), "another commit"),
+                              (dict(rs.CONTROL_CODE, code_hash="h"), "another code_hash")):
+            self.finish(config, code)
+            self.assertRefused(config, message, ("cal_b",))
+        self.finish(config, rs.CONTROL_CODE)
+        self.assertRefused(dict(config, max_steps=838, warmup_steps=1), "another config", ("cal_b",))
+        self.assertRefused(config, "on bird_dev: only the final recipe", ("bird_dev",))
+        self.finish(config, rs.CONTROL_CODE, commit="c")  # cal-A was evaluated with other code.
+        self.assertRefused(config, "cal_a662.* was made with another commit", ("cal_b",))
+
+    def test_the_pinned_configuration_is_the_current_one(self):
+        # Configuration and evaluation arguments, recorded by running the code of c67c57e.
+        config, root = rs.screen_config("control"), Path("/d")
+        args = [arg.replace("\\", "/") for arg in rs.evaluation_args("control", config, root, root / "c")]
+        self.assertEqual(hashlib.sha256(json.dumps([config, args], sort_keys=True).encode()).hexdigest()[:16], "7473af94f4d25bf8")
+
+
+class TestRefusals(RunBase):
+    def test_a_final_run_of_the_stored_control_code_is_refused(self):
+        for name in rs.FINAL:
+            with patch.object(self, "NAME", name):
+                config = recipe("cosine", name=name)
+                self.finish(config, rs.CONTROL_CODE)
+                self.assertRefused(config, "another commit")
 
     def test_unfinished_runs(self):
         config = recipe("cosine")
@@ -373,6 +413,15 @@ class TestPrompts(Base):
                     patch("src.training.runtime.check_prompt_format"), patch("src.training.runtime.seed_everything"), \
                     self.assertRaisesRegex(FileNotFoundError, "database_description is missing"):
                 self.evaluate(split, "r", generate=lambda answer: None)
+
+    def test_the_launch_file_names_both_commits(self):
+        self.describe("train/train_databases")
+        (self.root / "screen.json").write_text(json.dumps(dict(commit="trained")))  # The checkpoint lies in this folder.
+        self.evaluate("cal_b", "r")
+        launch = json.loads(next((self.root / "r").glob("launch-*.json")).read_text())
+        self.assertEqual((launch["commit"], launch["checkpoint_commit"]), ("c", "trained"))
+        for other in ("Qwen/Qwen2.5-Coder-3B-Instruct", str(self.root.parent / "none" / "checkpoint")):
+            self.assertIsNone(self.script.checkpoint_commit(other))
 
     def test_overlap_with_the_training_file_stops(self):
         self.describe("train/train_databases")

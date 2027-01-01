@@ -21,7 +21,8 @@ named in final_recipe.json; both names refuse to run until the state in that fil
 Outputs: <drive-root>/runs/m3-final-<jepa|nojepa>-seed<seed>/ and runs/m5-eval-final-<jepa|nojepa>-seed<seed>/.
 
 --split cal_b or bird_dev evaluates a finished final run (cal_b also the finished control, seed 42) on that split and
-trains nothing. The training and the cal-A 662 evaluation must be finished, with the same commit and configuration.
+trains nothing. The training and the cal-A 662 evaluation must be finished, with the same commit and configuration; the
+control may also be the stored one (CONTROL_CODE).
 BIRD-dev runs through the S5.4 cell of Notebook 05. Outputs: <split>/<schema mode>/ in the evaluation folder of the run.
 
 Example:
@@ -117,6 +118,8 @@ SPLITS = {
                      sprime_sha256="c2709f0e4d2e88379a4cddb392851eb38ee2bb6e58641d2f94902fb66a8fcab5",
                      data_file="data/test.jsonl", data_sha256="c95d7c38b797fdfa2b5658f294710a888963d1d132c8abaa5a12de3b61736bff"),
 }
+# The stored control of seed 42, the only run of other code that is evaluated on a split (cal_b); same configuration.
+CONTROL_CODE = dict(commit="c67c57e16ccb4139f7dba04b5c357afdc5f4201b", code_hash="e3cb10a5945e1ceb8b4677291f11c9d6c7c2ea2704ecb0e55bcc6af2349322eb")
 # Variable of the S5.4 cell of Notebook 05 -> the evaluation option it carries.
 S54_OPTIONS = {"S54_RUN_DIR": "--run-dir", "S54_BASELINE": "--baseline", "S54_SCHEMA_MODE": "--schema-mode",
                "S54_MAX_PROMPT_LENGTH": "--max-prompt-length", "S54_MAX_NEW_TOKENS": "--max-new-tokens",
@@ -447,8 +450,11 @@ def check_cal_a(name: str, config: Dict[str, object], root: Path, provenance: Di
 def run_split(name: str, config: Dict[str, object], split: str, root: Path, provenance: Dict[str, object],
               evaluate: Callable[[List[str]], None]) -> Path:
     """Evaluates a finished run on a split after cal-A; config is that of the run itself. Trains nothing."""
-    target, checkpoint = split_config(name, config, split), check_cal_a(name, config, root, provenance)
-    with claim_run(root / "runs" / train_run_id(name, config["seed"]), launch_record(name, config, provenance),
+    target, run_dir = split_config(name, config, split), root / "runs" / train_run_id(name, config["seed"])
+    saved = readable_json(run_dir / "screen.json") if name == "control" else None
+    code = CONTROL_CODE if saved and saved.get("commit") == CONTROL_CODE["commit"] else provenance
+    checkpoint = check_cal_a(name, config, root, code)
+    with claim_run(run_dir, launch_record(name, config, code),
                    evaluation_dir(root, name, config["seed"])):
         results = evaluate_checkpoint(name, target, root, checkpoint, evaluate)
     if not evaluation_finished(results):  # A notebook that skipped its cell ends without an error.

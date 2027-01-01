@@ -171,6 +171,12 @@ def adapter_rank(checkpoint: str) -> Optional[int]:
     return json.loads(config.read_text(encoding="utf-8"))["r"] if config.is_file() else None
 
 
+def checkpoint_commit(checkpoint: str) -> Optional[str]:
+    """Commit that trained the checkpoint, from the screen.json of its run folder; None for any other checkpoint."""
+    record = next((p / "screen.json" for p in Path(checkpoint).parents if (p / "screen.json").is_file()), None)
+    return json.loads(record.read_text(encoding="utf-8"))["commit"] if record else None
+
+
 def run_eval_generator_only(
     args: argparse.Namespace,
     generate_fn: Optional[Callable[[str, str, str], Dict[str, Any]]] = None,
@@ -224,7 +230,8 @@ def run_eval_generator_only(
     run_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     (run_dir / f"launch-{stamp}.json").write_text(json.dumps(
-        {"stage": "generator_only", "argv": sys.argv[1:], **provenance, "started": stamp}, indent=2))
+        {"stage": "generator_only", "argv": sys.argv[1:], **provenance,
+         "checkpoint_commit": checkpoint_commit(checkpoint), "started": stamp}, indent=2))
 
     if Path(args.db_dir).resolve() == Path(LOCAL_DB_DIR).resolve():  # rebuild /content/bird_db from BIRD zips on Drive
         ensure_databases(str(Path(args.data_dir).resolve().parent))
