@@ -1,4 +1,4 @@
-"""Run one generator-only baseline (B0-B5) on cal-A 300, cal-A 662, cal-B (353), or BIRD-dev via NB05 S5.4.
+"""Run one generator-only baseline (B0-B5) on cal-A 300, cal-A 662, cal-B (353), Spider, or BIRD-dev via NB05 S5.4.
 
 B0  python scripts/eval_generator_only.py --run-dir <Drive>/runs/m5-eval-b0-seed42 --baseline b0 \\
         --checkpoint Qwen/Qwen2.5-Coder-3B-Instruct --schema-mode full --data-dir <Drive>/data
@@ -10,8 +10,9 @@ gold_tables shows only the tables of the gold query (ORACLE upper bound, never a
 --schema-mode sprime_rich (M32 `schema` screen): the tables of S' with column descriptions, values and join keys; needs
 the BIRD folders unpacked under --bird-root.
 
-Results go to <run-dir>/{cal_a300,cal_a662,cal_b,bird_dev}/{full,sprime,sprime_rich,gold_tables}[_fp16]/ (QUC U4). Rerunning the same command resumes.
+Results go to <run-dir>/{cal_a300,cal_a662,cal_b,bird_dev,spider_test,spider_smoke}/{full,sprime,sprime_rich,gold_tables}[_fp16]/ (QUC U4). Rerunning the same command resumes.
 BIRD-dev (--split bird_dev) is restricted to the S5.4 cell of notebooks/05_end_to_end_evaluation.ipynb.
+Spider (--split spider_test, spider_smoke) reads the files of scripts/prepare_spider.py; --data-dir and --db-dir name its outputs.
 Provenance (commit, dirty, code_hash) is written to launch-<stamp>.json like run_stage; a number from a
 dirty tree or from work/ code is a check number, not a main number (QUC s2.4 item 4).
 """
@@ -31,6 +32,7 @@ if REPO_ROOT not in sys.path:
 
 from scripts.colab.run_stage import (DEFAULT_GENERATOR, LOCAL_BIRD_ROOT, LOCAL_DB_DIR, code_provenance,  # noqa: E402
                                      ensure_databases)
+from scripts.prepare_spider import SPIDER_SPLITS, verified_rows  # noqa: E402
 from src.evaluation.generator_only import (evaluate_generator_only, full_schema, gold_tables,  # noqa: E402
                                            make_hf_generate_fn, make_rich_schema_fn, make_sprime_schema_fn,
                                            read_jsonl_lf, sha256_file, verified_cal_a_300,
@@ -201,6 +203,13 @@ def run_eval_generator_only(
             raise SystemExit("--limit is forbidden for --split bird_dev (no smoke runs on test.jsonl)")
         if not args.train_data:
             raise SystemExit("--train-data is required for --split bird_dev")
+    elif args.split in SPIDER_SPLITS:
+        if args.split == "spider_test" and args.limit is not None:
+            raise SystemExit("--limit is forbidden for --split spider_test (smoke runs use --split spider_smoke)")
+        if not args.train_data:
+            raise SystemExit(f"--train-data is required for --split {args.split}")
+        if Path(args.db_dir).resolve() == Path(LOCAL_DB_DIR).resolve():
+            raise SystemExit(f"--split {args.split} needs its own --db-dir, not the BIRD folder {LOCAL_DB_DIR}")
 
     from src.training.run_owner import check_owner
     from src.training.runtime import check_prompt_format, load_causal_model, seed_everything
@@ -251,6 +260,14 @@ def run_eval_generator_only(
         eval_rows = [all_rows[i] for i in eval_indices]
         expected_sprime_dbs = None
         sha_key = "cal_b_sha256"
+    elif args.split in SPIDER_SPLITS:
+        data_path = Path(args.data_dir) / f"{args.split}.jsonl"
+        all_rows, data_sha = verified_rows(data_path, args.split)
+        indices = list(range(len(all_rows)))
+        eval_indices = indices[:args.limit] if args.limit is not None else indices
+        eval_rows = [all_rows[i] for i in eval_indices]
+        expected_sprime_dbs = None
+        sha_key = f"{args.split}_sha256"
     else:
         data_path = Path(args.data_dir) / "retrieval_dev.jsonl"
         verified = verified_cal_a_662 if args.split == "cal_a662" else verified_cal_a_300
@@ -328,7 +345,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run-dir", required=True, help="runs/<run_id> assigned by the Leader (U27)")
     parser.add_argument("--baseline", required=True, choices=["b0", "b1", "b2", "b3", "b4", "b5"])
-    parser.add_argument("--split", choices=["cal_a300", "cal_a662", "cal_b", "bird_dev"], default="cal_a300",
+    parser.add_argument("--split", choices=["cal_a300", "cal_a662", "cal_b", "bird_dev", *SPIDER_SPLITS], default="cal_a300",
                         help="Evaluation split (default: cal_a300; bird_dev requires NB05 S5.4)")
     parser.add_argument("--checkpoint", default=None,
                         help="base model id or adapter folder (required for b2-b5; defaults to base generator for b0-b1)")
@@ -339,7 +356,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--db-dir", default=LOCAL_DB_DIR)
     parser.add_argument("--train-data", nargs="+", default=None,
-                        help="Train JSONL path(s) for overlap check (required for bird_dev; missing files raise error)")
+                        help="Train JSONL path(s) for overlap check (required for bird_dev and Spider; missing files raise error)")
     parser.add_argument("--prompt-format", choices=PROMPT_FORMATS, default="v2")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None, help="override device (default: cuda:0 if available else cpu)")
@@ -347,7 +364,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="fp16: no 4-bit quantization of the base model (GPU only)")
     parser.add_argument("--max-prompt-length", type=int, default=2048)
     parser.add_argument("--max-new-tokens", type=int, default=256)
-    parser.add_argument("--limit", type=int, help="first N questions (smoke check only; forbidden on bird_dev)")
+    parser.add_argument("--limit", type=int, help="first N questions (smoke check only; forbidden on bird_dev and spider_test)")
     return parser.parse_args(argv)
 
 
