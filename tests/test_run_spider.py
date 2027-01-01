@@ -484,7 +484,7 @@ class NotebookTests(t97.NotebookHarness):
         with patch.object(t97, "COMMIT", self.pinned):  # The harness puts the commit of its own clone there.
             return super().run_all(*args, **kwargs)
 
-    def save(self, n=2147):
+    def save(self, n=2147, mcnemar=dict(mcnemar=dict(a="b4", b="b1", ex=dict(n10=321, n01=221, mcnemar_p=0.0000214)))):
         """Result files with numbers that differ between the arms."""
         runs = self.root / "runs"
         for arm, correct in (("b4", 1500), ("b1", 1400)):
@@ -503,7 +503,7 @@ class NotebookTests(t97.NotebookHarness):
                            pct={rule: 100.0 * (ex + more) / 2147 for rule, more in (("ex", 0), ("exec_eval", 10), ("mars_row", 20))})
                  for arm, ex in (("b4", 1500), ("b1", 1400))}
         for name, content in dict(
-                screen=dict(commit="c" * 40, runtime=dict(python="P", torch="T", colab_release="R")), scores=dict(n=2147, arms=entry),
+                screen=dict(commit="c" * 40, runtime=dict(python="P", torch="T", colab_release="R")), scores=dict(n=2147, arms=entry, **mcnemar),
                 prompt_lengths=dict(spider_test=dict(max=900, over_limit=7), spider_smoke=dict(max=800, over_limit=0)),
                 retrieval_metrics_spider_test=dict(n=2147, table_recall=0.91, column_recall=0.92, join_connected_rate=0.93),
                 retrieval_metrics_spider_smoke=dict(n=20, table_recall=0.81, column_recall=0.82, join_connected_rate=0.83)).items():
@@ -521,7 +521,7 @@ class NotebookTests(t97.NotebookHarness):
         self.assertEqual(re.findall(r"\b[0-9a-f]{40}\b", raw), [self.pinned])
         self.assertNotRegex(raw.lower(), r"bird.?dev|control|seed43|[\w.]+@[\w.]+|hf_|token =|secret|access")
         text = "".join(notebook["cells"][0]["source"])
-        for part in ("T4", "2026.07", "một** tab", "ước tính", "5,6 giờ", "chưa đo thời gian", "Chỉ chạy **một lần**",
+        for part in ("T4", "2026.07", "một** tab", "ước tính", "1,5 giờ", "5 đến 7 giờ", "Chắc chắn phải chạy qua nhiều phiên", "45 phút đầu", "giữ tab mở", "Chỉ chạy **một lần**",
                      "không chạy lại để lấy số đẹp hơn", "DỪNG", "HOÀN TẤT", rs.SPRIME_RUN, *rs.ARMS.values()):
             self.assertIn(part, text)
 
@@ -540,9 +540,10 @@ class NotebookTests(t97.NotebookHarness):
         self.assertEqual((passed, self.calls(), self.drive.flushed), (4, [""], 1), output)
         for line in ("Run id: m7-spider-sprime-seed42, m7-spider-b4-seed42, m7-spider-b1-seed42",
                      "Runtime và GPU: R, Python P, torch T, G-meta", "Commit: " + "c" * 40,
-                     "S' của bộ test: đủ bảng 0.91, đủ cột 0.92, nối được 0.93, 2147 câu; prompt dài nhất 900 token, quá 2.048 token: 7 câu",
-                     "S' của 20 câu dev: đủ bảng 0.81", "chạy thử 20 câu dev: 18 câu chạy được, 1 câu rỗng / 20",
+                     "S' của bộ test: độ phủ bảng (trung bình) 0.91, độ phủ cột (trung bình) 0.92, nối được 0.93, 2147 câu; prompt dài nhất 900 token, quá 2.048 token: 7 câu",
+                     "S' của 20 câu dev: độ phủ bảng (trung bình) 0.81", "chạy thử 20 câu dev: 18 câu chạy được, 1 câu rỗng / 20",
                      "bộ test: 2145 câu chạy được, 1 câu rỗng / 2147", "bộ nhớ GPU cao nhất: 3.00 GiB", "chạy lại 2 lần",
+                     "McNemar theo EX (quy tắc chính): chỉ B4 đúng 321 câu, chỉ mô hình gốc đúng 221 câu, p = 2.14e-05\n",
                      "Người chạy: (tự điền)", "số câu chấm lại khác lúc chạy: 0"):
             self.assertIn(line, output)
         b4, b1 = output[output.index("B4 (đã train"):].split("Mô hình gốc, run id m7-spider-b1-seed42:")
@@ -552,6 +553,13 @@ class NotebookTests(t97.NotebookHarness):
             self.assertIn(f"script công khai của MARS-SQL: {ex + 20} câu đúng / 2147", part)
         self.assertTrue(output.rstrip().endswith("rồi đóng tab được."))
         self.assertNotIn("DỪNG", output)
+
+    def test_the_report_gives_the_note_when_mcnemar_was_not_computed(self):
+        note = "not computed: 1,024 or more discordant pairs; each arm was scored alone"
+        self.save(mcnemar=dict(mcnemar=None, mcnemar_note=note))
+        passed, output = self.run_all()
+        self.assertEqual(passed, 4, output)
+        self.assertIn(f"McNemar theo EX (quy tắc chính): {note}\n", output)
 
     def test_missing_answers_give_no_report(self):
         for name in ("predictions", "metrics", "scores"):
