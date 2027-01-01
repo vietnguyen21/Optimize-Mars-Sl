@@ -32,6 +32,11 @@ def columns_read(connection, sql):
     return read
 
 
+def position(column):
+    """Where a column starts in the query: its first part, as sqlglot gives no position to a quoted name after a dot (T1.'name')."""
+    return column.parts[0].meta['start']
+
+
 class Query:
     """A parsed query and the FROM items of each of its SELECTs."""
 
@@ -91,7 +96,7 @@ class Query:
                 raise Unresolved(f'{name} is in several tables')
             current = current.parent
         # SQLite takes a double-quoted name that is no column for a string.
-        if not qualifier and (name in outputs or self.sql[column.this.meta['start']] == '"'):
+        if not qualifier and (name in outputs or self.sql[position(column)] == '"'):
             return None, None
         raise Unresolved(f'{column.sql()} is no column')
 
@@ -115,7 +120,7 @@ class Query:
                     continue
                 (left, a), (right, b) = (self.resolve(side, scope) for side in sides)
                 if a and b and left != right and left[0] == right[0] == id(scope):
-                    out.append((sides[0].this.meta['start'], a, b))
+                    out.append((position(sides[0]), a, b))
                     merged = groups[left[1]] | groups[right[1]]
                     groups.update(dict.fromkeys(merged, merged))
         if len(groups[next(iter(groups))]) < len(sources):
@@ -136,7 +141,7 @@ def trace(sql, schema, connection):
             if not column.is_star:
                 origin = query.resolve(column, scope)[1]
                 if origin:
-                    columns.append((column.this.meta['start'], '.'.join(origin)))
+                    columns.append((position(column), '.'.join(origin)))
     # The database's own reading decides: a wrong or missing table of a column, or SELECT * on a table, shows here.
     if {name.lower() for _, name in columns} != {'.'.join(pair) for pair in read}:
         raise Unresolved('the columns differ from those SQLite reads')

@@ -189,6 +189,27 @@ class TestTrace(World):
             with self.subTest(sql):
                 self.assertEqual(self.trace(sql), f"tables: {tables}\njoins: {joins}\ncolumns: {columns}")
 
+    def test_a_name_in_single_quotes(self):
+        # sqlglot gives no position to such a name. SQLite: a column after a dot, a string without one.
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.executescript('CREATE TABLE t("Group" TEXT, a INTEGER); CREATE TABLE u("Group" TEXT, b INTEGER);')
+        schema = rich_schema.read_schema(connection)
+        for sql, tables, joins, columns in (
+                ("SELECT T1.'Group' FROM t AS T1", "t", "none", "t.Group"),
+                ("SELECT T1.a, T1.'Group' FROM t AS T1 WHERE T1.a > 1", "t", "none", "t.a, t.Group"),
+                ("SELECT T1.'Group', T1.a FROM t AS T1 ORDER BY T1.'Group'", "t", "none", "t.Group, t.a"),
+                ("SELECT T2.b, T1.a FROM t AS T1 JOIN u AS T2 ON T1.'Group' = T2.'Group'", "t, u", "t.Group = u.Group",
+                 "u.b, t.a, t.Group, u.Group"),
+                ("SELECT T.'Group' FROM (SELECT T1.'Group' FROM t AS T1) AS T", "t", "none", "t.Group"),
+                ("SELECT main.t.'Group' FROM t", "t", "none", "t.Group"),
+                ("SELECT 'Group', a FROM 't'", "t", "none", "t.a"),
+                ("SELECT \"Group\" FROM t", "t", "none", "t.Group")):
+            with self.subTest(sql):
+                self.assertEqual(sql_trace.trace(sql, schema, connection), f"tables: {tables}\njoins: {joins}\ncolumns: {columns}")
+        with self.assertRaisesRegex(sql_trace.Unresolved, "a join without"):
+            sql_trace.trace("SELECT T1.a FROM t AS T1 JOIN u AS T2 ON T1.'Group' = 'Group'", schema, connection)
+
     def test_no_outline_instead_of_a_guess(self):
         for sql in ("SELECT name FROM", "SELECT nope FROM person", "SELECT name FROM missing",
                     "SELECT person_id FROM Sale JOIN visit ON Sale.person_id = visit.person_id",  # Ambiguous.
@@ -469,6 +490,22 @@ class TestJoint(JointWorld):
         self.assertEqual((item["rows"], item["rows_left_out"], item["rows_with_outline"], item["longest_completion"], item["output_cap"]),
                          (58, 2, 56, longest, screen_data.output_cap(longest)))
         self.assertEqual(report["candidates_without_outline"], dict(unparsable=1, unresolved=1))
+
+    def test_a_name_in_single_quotes_does_not_stop_the_build(self):
+        self.rows[56]["answer"] = "SELECT T1.'name' FROM person AS T1"  # Only the joint files hold this row.
+        self.sft.write_bytes(screen_data.jsonl(self.rows))
+        report = self.joint()
+        self.assertEqual(self.read(self.TRACE)[56]["think_steps"], "tables: person\njoins: none\ncolumns: person.name")
+        self.assertEqual([report["files"][name]["rows"] for name in (self.PLAIN, self.TRACE)], [59, 58])
+        self.assertEqual(report["candidates_without_outline"], dict(unparsable=1, unresolved=1))
+
+    def test_a_long_completion_raises_the_output_cap(self):
+        self.rows[0]["answer"] = f"SELECT name FROM person WHERE id IN ({', '.join(['1'] * 200)})"
+        self.sft.write_bytes(screen_data.jsonl(self.rows))
+        files = self.joint()["files"]
+        found = [(files[name]["longest_completion"], files[name]["output_cap"]) for name in (self.PLAIN, self.TRACE)]
+        screen = json.loads((self.root / "screens" / "report.json").read_text("utf-8"))["trace"]
+        self.assertEqual([*found, (screen["longest_completion"], screen["output_cap"])], [(423, 576), (438, 576), (438, 576)])
 
     def test_the_trainer_keeps_every_row_in_both_formats(self):
         try:
