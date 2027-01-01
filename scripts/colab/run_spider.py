@@ -50,8 +50,9 @@ CONFIG: Dict[str, Any] = dict(
 SPRIME_RUN = "m7-spider-sprime-seed42"
 ARMS = {"b4": "m7-spider-b4-seed42", "b1": "m7-spider-b1-seed42"}
 SMOKE, TEST = "spider_smoke", "spider_test"
-# Smoke gate, fixed before the first run. EX is no gate.
-MAX_EMPTY, MIN_EXECUTING = 5, 10
+# Smoke gate, fixed before the first run. EX is no gate. The base model executed 52 % of its BIRD-dev answers and B4 78 %,
+# so a common gate of 10 of 20 would stop a healthy base model about once in three runs.
+MAX_EMPTY, MIN_EXECUTING = 5, {"b4": 10, "b1": 5}
 SPRIME_FIELDS = {"question_id", "db_id", "tables", "columns", "join_edges", "retriever_checkpoint", "commit"}
 # run(name, *args): a script of scripts/ or a function of this module, in its own process.
 Run = Callable[..., None]
@@ -200,6 +201,10 @@ def results_dir(root: Path, arm: str, split: str) -> Path:
     return root / "runs" / ARMS[arm] / split / "sprime"
 
 
+def arm_checkpoint(root: Path, arm: str) -> str:
+    return str(root / CONFIG["adapter"]) if arm == "b4" else CONFIG["generator"]
+
+
 def evaluate_arm(root: Path, local: Path, arm: str, split: str, run: Run) -> None:
     """Runs the evaluation unless it is finished; stored answers are not generated again."""
     results, sprime_dir = results_dir(root, arm, split), root / "runs" / SPRIME_RUN
@@ -215,7 +220,7 @@ def evaluate_arm(root: Path, local: Path, arm: str, split: str, run: Run) -> Non
     print(f"SPIDER_STEP {arm} on {split}", flush=True)
     check_owner()
     run("eval_generator_only.py", "--run-dir", str(root / "runs" / ARMS[arm]), "--baseline", arm, "--split", split,
-        "--checkpoint", str(root / CONFIG["adapter"]) if arm == "b4" else CONFIG["generator"],
+        "--checkpoint", arm_checkpoint(root, arm),
         "--schema-mode", "sprime", "--sprime-file", str(sprime_path(sprime_dir, split)),
         "--data-dir", str(local / "data"), "--db-dir", str(local / "db"), "--train-data", str(root / CONFIG["train_data"]),
         "--prompt-format", CONFIG["prompt_format"], "--seed", str(CONFIG["seed"]), "--base-weights", CONFIG["base_weights"],
@@ -229,14 +234,14 @@ def check_smoke(root: Path, arm: str) -> None:
     rows = read_jsonl_lf(results_dir(root, arm, SMOKE) / "predictions.jsonl")
     empty, executing = sum(not row["pred_sql"].strip() for row in rows), sum(row["exec_ok"] for row in rows)
     text = f"smoke of {arm}: {len(rows)} rows, {empty} empty, {executing} executing"
-    if len(rows) < SPIDER_SPLITS[SMOKE][0] or empty > MAX_EMPTY or executing < MIN_EXECUTING:
-        raise stop(f"{text}; needs {SPIDER_SPLITS[SMOKE][0]} rows, at most {MAX_EMPTY} empty, at least {MIN_EXECUTING} "
+    if len(rows) < SPIDER_SPLITS[SMOKE][0] or empty > MAX_EMPTY or executing < MIN_EXECUTING[arm]:
+        raise stop(f"{text}; needs {SPIDER_SPLITS[SMOKE][0]} rows, at most {MAX_EMPTY} empty, at least {MIN_EXECUTING[arm]} "
                    "executing. The test set was not touched.")
     print(f"SPIDER_STEP {text}: passed", flush=True)
 
 
 def check_arms(root: Path, split: str, provenance: Dict[str, Any], runtime: Dict[str, Any]) -> None:
-    """Both arms differ in the checkpoint only."""
+    """Each arm ran its own model, and nothing else differs."""
     expected = {"split": split, "n": SPIDER_SPLITS[split][0], f"{split}_sha256": SPIDER_SPLITS[split][2], "limit": None,
                 "schema_mode": "sprime", "sprime_file": str(sprime_path(root / "runs" / SPRIME_RUN, split)),
                 "prompt_format": CONFIG["prompt_format"], "max_prompt_length": CONFIG["max_prompt_length"],
@@ -246,7 +251,8 @@ def check_arms(root: Path, split: str, provenance: Dict[str, Any], runtime: Dict
     metas = {}
     for arm, run_id in ARMS.items():
         meta = readable_json(results_dir(root, arm, split) / "meta.json") or {}
-        wrong = sorted(key for key, value in expected.items() if meta.get(key, "missing") != value)
+        own = {"checkpoint": arm_checkpoint(root, arm), "lora_rank": CONTROL["lora_rank"] if arm == "b4" else None}
+        wrong = sorted(key for key, value in {**expected, **own}.items() if meta.get(key, "missing") != value)
         if wrong:
             raise stop(f"{arm} on {split} ran with another {', '.join(wrong)}.")
         hashes = {(readable_json(path) or {}).get("code_hash") for path in (root / "runs" / run_id).glob("launch-*.json")}

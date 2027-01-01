@@ -339,8 +339,8 @@ class StopTests(RunnerCase):
         def answers(empty, failing):
             return lambda question: "" if numbers[question] < empty else \
                 "SELECT nope" if numbers[question] < empty + failing else "SELECT 1"
-        for arm, calls in (("b4", STEPS[:6]), ("b1", STEPS[:7])):
-            for empty, failing in ((6, 0), (0, 11)):
+        for arm, calls, too_many in (("b4", STEPS[:6], 11), ("b1", STEPS[:7], 16)):  # 9 and 4 executing.
+            for empty, failing in ((6, 0), (0, too_many)):
                 with self.subTest(arm=arm, empty=empty, failing=failing):
                     bad = answers(empty, failing)
                     self.answer = lambda this, question: bad(question) if this == arm else "SELECT 1"
@@ -351,9 +351,18 @@ class StopTests(RunnerCase):
                         self.assertFalse((self.run_dir(name) / "spider_test").exists())
                     for folder in (rs.SPRIME_RUN, *rs.ARMS.values()):
                         shutil.rmtree(self.root / "runs" / folder, ignore_errors=True)
-        bad = answers(5, 5)  # Exactly on the limits.
-        self.answer = lambda arm, question: bad(question) if question in numbers else "SELECT 1"
-        self.assertIsNone(self.launch()[1])
+        limits = dict(b4=answers(5, 5), b1=answers(5, 10))  # Exactly on the limits: 10 and 5 executing.
+        self.answer = lambda arm, question: limits[arm](question) if question in numbers else "SELECT 1"
+        output, error = self.launch()
+        self.assertIsNone(error)
+        for text in ("b4: 20 rows, 5 empty, 10 executing: passed", "b1: 20 rows, 5 empty, 5 executing: passed"):
+            self.assertIn(text, output)
+
+    def test_the_adapter_in_the_base_arm_stops_after_the_smoke(self):
+        with patch.object(rs, "arm_checkpoint", lambda root, arm: str(root / rs.CONFIG["adapter"])):
+            self.cut_at("after", STEPS[6])
+            self.launch()
+        self.assertStops("SPIDER_STOP: b1 on spider_smoke ran with another checkpoint, lora_rank", [])
 
     def test_a_smoke_with_fewer_rows_stops(self):
         self.cut_at("before", STEPS[7])
@@ -382,6 +391,17 @@ class StopTests(RunnerCase):
                     good = path.read_bytes()
                     change(split, "b1", **values)
                     self.assertStops(f"SPIDER_STOP: .*{pattern}", [])
+                    path.write_bytes(good)
+            adapter = str(self.root / rs.CONFIG["adapter"])
+            for arm, values, pattern in (("b1", dict(checkpoint=adapter, lora_rank=16), "another checkpoint, lora_rank"),
+                                         ("b4", dict(checkpoint=rs.CONFIG["generator"], lora_rank=None), "another checkpoint, lora_rank"),
+                                         ("b4", dict(checkpoint=adapter + "-other"), "another checkpoint"),
+                                         ("b4", dict(lora_rank=64), "another lora_rank")):
+                with self.subTest(split=split, arm=arm, values=values):
+                    path = rs.results_dir(self.root, arm, split) / "meta.json"
+                    good = path.read_bytes()
+                    change(split, arm, **values)
+                    self.assertStops(f"SPIDER_STOP: {arm} on {split} ran with {pattern}\\.", [])
                     path.write_bytes(good)
         launch = next(self.run_dir("b4").glob("launch-*.json"))
         good = launch.read_bytes()
