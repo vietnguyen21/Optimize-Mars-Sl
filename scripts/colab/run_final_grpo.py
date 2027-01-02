@@ -32,7 +32,8 @@ from scripts.colab.run_screen import (check_inputs, claim_run, finished_checkpoi
 from scripts.colab.run_stage import DEFAULT_DRIVE_ROOT, LOCAL_DB_DIR, code_provenance, ensure_drive  # noqa: E402
 from src.training.run_owner import check_owner, owned  # noqa: E402
 from src.training.s4_data import apply_pass_at_4  # noqa: E402
-from src.training.s4_pass_at_4 import PART_FILE, checkpoint_weights, merge_parts, prepare, sample_part  # noqa: E402
+from src.training.s4_pass_at_4 import (PART_FILE, check_range, checkpoint_weights, merge_parts, prepare,  # noqa: E402
+                                       sample_part)
 from src.training.s4_pipeline import save_once, sha256  # noqa: E402
 
 NAME = "final-jepa"
@@ -51,7 +52,10 @@ def output_cap(config: Dict[str, object], chosen: Optional[int]) -> int:
     if chosen is None and config["max_new_tokens"] != B5_OUTPUT_TOKENS:
         raise SystemExit(f"Refusing: the recipe answers with up to {config['max_new_tokens']} tokens, B5 sampled "
                          f"{B5_OUTPUT_TOKENS}. Give the decided cap with --max-new-tokens, the same for every command.")
-    return chosen or B5_OUTPUT_TOKENS
+    cap = B5_OUTPUT_TOKENS if chosen is None else chosen
+    if not 0 < cap < config["max_length"]:
+        raise SystemExit(f"Refusing an output cap of {cap} tokens: prompt and output share {config['max_length']}.")
+    return cap
 
 
 def sft_checkpoint(config: Dict[str, object], root: Path) -> Path:
@@ -135,6 +139,8 @@ def main() -> None:
     args = parser.parse_args()
     if (args.start is None) != (args.end is None):
         parser.error("--start and --end belong together")
+    if args.start is not None:
+        check_range(args.start, args.end)
     config = screen_config(NAME)
     cap = output_cap(config, args.max_new_tokens)
     ensure_drive(args.drive_root)
