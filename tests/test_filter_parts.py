@@ -524,6 +524,11 @@ class TestScript(Fixture):
             for other, cap in ((dict(config, sft_sha256="other"), 256), (config, 512)):
                 with self.assertRaisesRegex(ValueError, "sampled with another"):
                     rf.merge(other, self.root, checkpoint, cap)
+            weights = checkpoint / "adapter_model.bin"
+            weights.write_text("retrained")
+            with self.assertRaisesRegex(ValueError, "sampled with another checkpoint_sha256"):
+                rf.merge(config, self.root, checkpoint, 256)
+            weights.write_text("tiny")
             run_dir, commands = self.root / "runs" / rf.GRPO_RUN, []
             with patch.object(rf.subprocess, "run", side_effect=lambda command, **options: commands.append(command)), \
                     patch.object(rf, "finished_checkpoint", return_value=None), \
@@ -531,6 +536,9 @@ class TestScript(Fixture):
                 rf.train(config, self.root, checkpoint, 256, dict(commit="c", code_hash="h"))
             self.assertEqual(commands, [])
             (run_dir / "owner.json").unlink()
+            with patch.object(rf.subprocess, "run"), patch.object(rf, "finished_checkpoint", return_value=None), \
+                    self.assertRaisesRegex(SystemExit, "GRPO ended before step"):
+                rf.train(config, self.root, checkpoint, 256, dict(commit="c", code_hash="h"))
             with patch.object(rf.subprocess, "run", side_effect=lambda command, **options: commands.append(command)), \
                     patch.object(rf, "finished_checkpoint", side_effect=[None, self.checkpoint]):
                 rf.train(config, self.root, checkpoint, 256, dict(commit="c", code_hash="h"))
