@@ -394,6 +394,7 @@ class TestFinalRecipe(unittest.TestCase):
             self.assertEqual((config["factors"], config["recipe_sha256"]), (["chat"], hashlib.sha256(recipe.read_bytes()).hexdigest()))
 
     def test_refused_factor_lists(self):
+        unpinned = {key: dict.fromkeys(values) for key, values in rs.JOINT_DATA.items()}
         for factors, message in (
                 ((), "one or more different names"), (("cosine", "cosine"), "one or more different names"),
                 *(((name, "cosine"), "one or more different names") for name in ("control", "rank64", "longcot", "fp16", "gold_tables", "check20", "mem3072", "other")),
@@ -403,7 +404,7 @@ class TestFinalRecipe(unittest.TestCase):
                 (("len3072", "trace"), "joint data file for .*'len3072', 'trace'.* is not pinned yet"),  # sft_trace.jsonl has 6,697 rows.
                 (("epoch2",), "epoch2 without cosine"), (("chat", "epoch2"), "epoch2 without cosine")):
             for name in rs.FINAL:
-                with self.subTest(factors), self.assertRaisesRegex(SystemExit, message):
+                with self.subTest(factors), patch.object(rs, "JOINT_DATA", unpinned), self.assertRaisesRegex(SystemExit, message):
                     self.config(*factors, name=name)
         with patch.dict(rs.FACTORS, chat=dict(prompt_format="v2chat", max_new_tokens=300)), \
                 self.assertRaisesRegex(SystemExit, "set max_new_tokens to different values"):
@@ -606,6 +607,29 @@ class TestCells(unittest.TestCase):
                 recipe = rs.screen_config("final-jepa", seed, dict(state="frozen", factors=factors, sha256="r"))
                 self.assertEqual(dict(config, recipe_sha256="r"), recipe)
 
+    def test_the_four_pinned_files(self):
+        # Typed from report.json of the build at c0d756c, not read from the code.
+        folder = "runs/m7-m32-joint-seed42/c0d756ca68e5"
+        self.assertEqual(rs.JOINT_DATA, {
+            frozenset({"schema", "len3072"}): dict(
+                sft_data=f"{folder}/sft_schema_len3072.jsonl", expected_rows=6996,
+                sft_sha256="42c54507ef01334ce483cb1b7bb6807413227e5e8e1df31eb8e29af547fca6fe"),
+            frozenset({"schema", "len3072", "trace"}): dict(
+                sft_data=f"{folder}/sft_schema_len3072_trace.jsonl", expected_rows=6979, max_new_tokens=512,
+                sft_sha256="be5073121e97107515ba8264937f6447cb00550d0af23f34b58db59793cc3748"),
+            frozenset({"schema", "trace"}): dict(
+                sft_data=f"{folder}/sft_schema_trace.jsonl", expected_rows=6697, max_new_tokens=512,
+                sft_sha256="6bf9cc97e0106dcbeaa60374e8aa3a5bfb07519a4a01d10494710578f77e39dd"),
+            frozenset({"len3072", "trace"}): dict(
+                sft_data=f"{folder}/sft_len3072_trace.jsonl", expected_rows=7155, max_new_tokens=512,
+                sft_sha256="5773c4b588d09dd74685589b6dfb1e39228c08104c4708408f179339d61bf47d")})
+        # Rows / 8 rounded up: 874.5, 872.4, 837.1, 894.4, 897.
+        steps = {"schema+len3072": 875, "schema+len3072+trace": 873, "schema+trace": 838, "len3072+trace": 895, "len3072": 897}
+        for name, seed in rs.CELLS.items():
+            own = "+".join(factor for factor in name.split("-") if factor in rs.OWN_DATA)
+            self.assertEqual(rs.screen_config(name, seed)["max_steps"], steps.get(own, 838), name)
+        self.assertEqual(rs.screen_config("m35-mem")["sft_data"], f"{folder}/sft_schema_len3072_trace.jsonl")
+
     def test_everything_else_is_refused_before_drive(self):
         with patch.multiple(rs, JOINT_DATA=PINS, ensure_drive=None, check_inputs=None, run_screen=None, run_split=None):
             for name, seed in rs.CELLS.items():
@@ -678,15 +702,44 @@ class TestCells(unittest.TestCase):
                 rs.colab_call("answer_longest_prompt", str(root), "m35-mem", "c")
             self.assertEqual((run.call_args.args[0][3:], run.call_args.kwargs["env"]), ([str(root), "m35-mem", "c"], str(run_dir)))
 
+    def test_the_memory_check_answers_from_its_own_folder_and_file(self):
+        config, seen = rs.screen_config("m35-mem"), []
+        gpu = types.SimpleNamespace(get_device_name=lambda i: "Tesla T4", max_memory_allocated=lambda i: 1, max_memory_reserved=lambda i: 2)
+
+        def make(model, tokenizer, *settings):
+            return lambda *row: seen.append((settings, row)) or dict(overlength=False, tokens_in=3, tokens_out=4)
+        fakes = {"torch": types.SimpleNamespace(cuda=gpu), "resource": types.ModuleType("resource"),
+                 "src.evaluation.generator_only": types.SimpleNamespace(make_hf_generate_fn=make)}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, fakes), \
+                patch("src.training.runtime.load_causal_model", lambda *a, **k: (None, None)):
+            root = Path(tmp)
+            # Both memory checks have their files, each with other questions and another longest prompt.
+            for line, name in enumerate(rs.MEMORY_CHECKS):
+                data, run_dir = root / rs.screen_config(name)["sft_data"], root / "runs" / rs.train_run_id(name)
+                data.parent.mkdir(parents=True)
+                run_dir.mkdir()
+                data.write_text("".join(json.dumps(dict(question=f"{name} {i}", schema="s")) + "\n" for i in range(2)))
+                (run_dir / "longest_rows.json").write_text(json.dumps(dict(prompt_line=line)))
+            rs.answer_longest_prompt(str(root), "m35-mem", "c")
+            self.assertEqual([path.parent.name for path in root.rglob("generation.json")], ["m3-m35-mem-seed42"])
+        self.assertEqual(seen, [(("v2chat", config["max_prompt_length"], config["max_new_tokens"]), ("m35-mem 1", "s", ""))])
+
+    def test_main_starts_the_memory_check_under_its_own_name(self):
+        gpu = types.SimpleNamespace(cuda=types.SimpleNamespace(get_device_name=lambda i: "Tesla T4"))
+        for name in rs.MEMORY_CHECKS:
+            with patch.dict(sys.modules, torch=gpu), patch.multiple(rs, ensure_drive=lambda root: None, code_provenance=lambda: dict(dirty=False)), \
+                    patch.object(rs, "check_inputs") as check, patch.object(rs, "run_mem3072") as run:
+                self.main("--screen", name, "--drive-root", "/d")
+            self.assertEqual(run.call_args.args[:3], (name, rs.screen_config(name), Path("/d")))
+            check.assert_called_once_with(rs.screen_config(name), Path("/d"))
+
     @unittest.skipIf(torch is None, "PyTorch not installed")
     def test_cpu_mode_with_the_real_factor_lists(self):
         try:
             import tokenizers, transformers  # noqa: F401,E401
         except ImportError:
             self.skipTest("Transformers required")
-        code = ("import sys; from scripts.colab import run_screen as rs\n"
-                "for values in rs.JOINT_DATA.values(): values.update({k: 512 if k == 'max_new_tokens' else 6979 if k == 'expected_rows' else 'x' for k in values})\n"
-                "rs.cpu_check(sys.argv[1], int(sys.argv[2]))")
+        code = "import sys; from scripts.colab import run_screen as rs; rs.cpu_check(sys.argv[1], int(sys.argv[2]))"
         for name, seed, cuts in (("m35-cosine-chat-schema-len3072-trace", 43, 2), ("m35-cosine-len3072-trace", 44, 2), ("m35-mem", 42, 0)):
             result = subprocess.run([sys.executable, "-c", code, name, str(seed)], capture_output=True, text=True, encoding="utf-8",
                                     cwd=REPO, env=dict(os.environ, PYTHONIOENCODING="utf-8"))

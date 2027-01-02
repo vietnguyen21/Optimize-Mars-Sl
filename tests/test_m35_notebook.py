@@ -12,7 +12,7 @@ from unittest.mock import patch
 from scripts.colab import run_screen as rs
 from tests import test_m32_final_notebooks as final
 from tests import test_m32_notebook as t97
-from tests.test_screens import PINS, tree
+from tests.test_screens import PINS, save_valid_checkpoint, tree
 
 NOTEBOOK = final.FOLDER / "M35_CHAY_LUOT.ipynb"
 EMPTY = "CELL = ''"
@@ -40,8 +40,10 @@ class M35NotebookFile(unittest.TestCase):
                    r"# 3\. |def setting|    return load|  +(done|scored) = |  +p = |    stop\(f'm3-|run\(|print\('\\n",
                    r"need\(|run_dir, |Run id: "]
         for old, new, allowed in zip(t97.code_cells(final.path("THANH")), t97.code_cells(NOTEBOOK), changed, strict=True):
-            for line in set(old.split("\n")) - set(new.split("\n")):
-                self.assertRegex(line, f"^({allowed})")
+            kept = {line.strip() for line in new.split("\n")}  # The report of a run stands in the else of the memory check.
+            for line in set(old.split("\n")):
+                if line.strip() not in kept:
+                    self.assertRegex(line, f"^({allowed})")
 
 
 class M35NotebookTests(t97.NotebookHarness):
@@ -56,7 +58,7 @@ class M35NotebookTests(t97.NotebookHarness):
         sources = [source.replace("COMMIT = ''", f"COMMIT = '{self.commit if commit is None else commit}'").replace(EMPTY, f"CELL = '{cell}'")
                    for source in t97.code_cells(NOTEBOOK)]
         with patch.object(t97, "code_cells", lambda notebook: sources):
-            return super().run_all(*args, **kwargs)
+            return t97.NotebookHarness.run_all(self, *args, **kwargs)  # Also used by MemoryCheckTests.
 
     def write_results(self):
         config = dict(schema_mode="sprime", max_steps=888)
@@ -68,7 +70,8 @@ class M35NotebookTests(t97.NotebookHarness):
     def test_an_empty_or_wrong_field_stops_before_drive(self):
         for fields, pattern in ((dict(commit=""), "chưa điền COMMIT"), (dict(cell=""), "chưa điền đúng CELL"),
                                 *((dict(cell=cell), "chưa điền đúng CELL") for cell in (
-                                    "chat", "chat-seed42", "m3-chat-seed44 ", "chat+trace-seed43", "chat-seed440"))):
+                                    "chat", "chat-seed42", "m3-chat-seed44 ", "chat+trace-seed43", "chat-seed440",
+                                    "mem-seed43", "mem-seed44", "mem-seed42 ", "chat-mem-seed42", "schema-len3072-trace-seed42"))):
             with self.subTest(fields):
                 passed, output = self.run_all(**fields)
                 self.assertEqual((passed, self.drive.mounted, self.repo.exists(), self.calls()), (0, 0, False, []))
@@ -134,6 +137,72 @@ class M35NotebookTests(t97.NotebookHarness):
             passed, output = self.run_all(start=start)
             self.assertEqual((passed, self.calls()), (0, []))
             self.assertStopped(output, "ô phía trên chưa đạt")
+
+
+class MemoryCheckTests(t97.NotebookHarness):
+    """CELL = 'mem-seed42': the real run_mem3072 writes the files and the final line, a fake runner prints that line."""
+    notebook, run_id, run_all = NOTEBOOK, "m3-m35-mem-seed42", M35NotebookTests.run_all
+    command = "--seed 42 --screen m35-mem"
+
+    def answer(self, error=None):
+        """Output and exit code of run_screen.py for this check."""
+        config, out = rs.screen_config("m35-mem"), rs.training_dir(self.root, "m35-mem")
+
+        def train(run_id, env):
+            if error:
+                raise error
+            save_valid_checkpoint(out, 3)
+            (out / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (dict(event="config", time_unix=100), *(
+                dict(step=step, time_unix=100 + 30 * step, peak_vram_bytes=(8 + step) * 2**30, peak_reserved_bytes=13 * 2**30) for step in (1, 2, 3)),
+                dict(event="finished", optimizer_steps=3))))
+
+        def call(function, root, name, *args):
+            files = {"longest_rows.jsonl": {}, "longest_rows.json": dict(row_tokens=[3072, 3051], prompt_tokens=3029)}
+            if function == "answer_longest_prompt":
+                files = {"generation.json": dict(gpu="G-saved", prompt_tokens=3029, output_tokens=55,
+                                                 peak_allocated_bytes=5 * 2**30, peak_reserved_bytes=6 * 2**30)}
+            for file, value in files.items():
+                (self.root / "runs" / self.run_id / file).write_text(json.dumps(value))
+        with contextlib.redirect_stdout(io.StringIO()) as text:
+            try:
+                rs.run_mem3072("m35-mem", config, self.root, dict(commit="c" * 40, code_hash="h"), train, call)
+            except SystemExit as exc:
+                return [f"{text.getvalue()}{exc}", 1]
+        return [text.getvalue(), 0]
+
+    def test_report_without_a_score(self):
+        answer = self.answer()
+        before = tree(self.root)
+        passed, output = self.run_all({"m35-mem": answer}, cell="mem-seed42")
+        self.assertEqual((passed, self.calls(), self.drive.flushed), (4, [self.command], 1), output)
+        self.assertTrue(output.startswith(f"Run id   : {self.run_id}\n"), output)
+        for line in (f"Run id: {self.run_id} (", "Kết quả: MEM3072_OK", f"Runtime và GPU: {t97.RELEASE}, Python 3.12.16, torch 2.11.0+cu128, G-saved",
+                     "Commit: " + "c" * 40, "Số bước đã train: 3, giây mỗi bước: [30, 30, 30]", "từ 3051 đến 3072 token",
+                     "khi train: cấp phát 11.00 GiB, giữ chỗ 13.00 GiB", "khi sinh câu trả lời: cấp phát 5.00 GiB, giữ chỗ 6.00 GiB",
+                     "Prompt dài nhất: 3029 token, câu trả lời cho prompt đó: 55 token (trần 512)", "Đã đo xong m35-mem-seed42."):
+            self.assertIn(line, output)
+        self.assertTrue(output.splitlines()[-1].startswith("HOÀN TẤT"))
+        self.assertNotRegex(output, "DỪNG|m5-eval|cal-A|chấm")
+        self.assertEqual(tree(self.root), before)
+        with patch.object(rs, "cpu_check") as check, patch.object(sys, "argv", ["run_screen.py", *self.command.split(), "--cpu-check"]):
+            rs.main()
+        check.assert_called_once_with("m35-mem", 42)
+
+    def test_failures_stop_without_a_report(self):
+        failed = self.answer(rs.GpuOutOfMemory("CUDA out of memory. Tried x"))
+        self.assertIn(f"\nMEM3072_FAILED {self.run_id} ", failed[0])
+        for answer, pattern in ((failed, f"HẾT BỘ NHỚ GPU trong bài đo {self.run_id}.*đã lưu.*gửi Leader"), (["Traceback", 1], "không chạy xong"),
+                                (["SCREEN_DONE m35-mem results", 0], "không chạy xong"), (["MEM3072_OK m3-m32-mem3072-seed42 x", 0], "không chạy xong"),
+                                (["REFUSED: another session is running x. If it was cut, wait 17 minutes and", 1], "chờ 17 phút")):
+            with self.subTest(answer):
+                passed, output = self.run_all({"m35-mem": answer}, cell="mem-seed42")
+                self.assertEqual((passed, self.drive.flushed), (2, 0))
+                self.assertStopped(output, pattern)
+
+    def test_an_unreadable_report_stops(self):
+        passed, output = self.run_all({"m35-mem": [f"MEM3072_OK {self.run_id} x", 0]}, cell="mem-seed42")
+        self.assertEqual((passed, self.drive.flushed), (3, 0))
+        self.assertStopped(output, "memory.json.*gửi Leader")
 
 
 if __name__ == "__main__":

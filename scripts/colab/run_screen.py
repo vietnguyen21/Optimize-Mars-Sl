@@ -118,13 +118,18 @@ CELLS = {
 }
 MEMORY_CHECKS = ("mem3072", "m35-mem")
 OWN_DATA = {"schema", "trace", "len3072"}  # Each has its own training rows; together they need a file of JOINT_DATA.
-# Built by scripts/build_screen_data.py --joint. None: not built and checked yet, so the set is refused.
+JOINT_FILES = "runs/m7-m32-joint-seed42/c0d756ca68e5"  # Built by scripts/build_screen_data.py --joint at c0d756c.
+# Rows and sha256 as in report.json of that folder. A set with a value None is refused.
 JOINT_DATA = {
-    frozenset({"schema", "len3072"}): dict(sft_data=None, sft_sha256=None, expected_rows=None),
+    frozenset({"schema", "len3072"}): dict(sft_data=f"{JOINT_FILES}/sft_schema_len3072.jsonl",
+        sft_sha256="42c54507ef01334ce483cb1b7bb6807413227e5e8e1df31eb8e29af547fca6fe", expected_rows=6996),
     # max_new_tokens: output_cap of this file in report.json.
-    frozenset({"schema", "len3072", "trace"}): dict(sft_data=None, sft_sha256=None, expected_rows=None, max_new_tokens=None),
-    frozenset({"schema", "trace"}): dict(sft_data=None, sft_sha256=None, expected_rows=None, max_new_tokens=None),
-    frozenset({"len3072", "trace"}): dict(sft_data=None, sft_sha256=None, expected_rows=None, max_new_tokens=None),
+    frozenset({"schema", "len3072", "trace"}): dict(sft_data=f"{JOINT_FILES}/sft_schema_len3072_trace.jsonl",
+        sft_sha256="be5073121e97107515ba8264937f6447cb00550d0af23f34b58db59793cc3748", expected_rows=6979, max_new_tokens=512),
+    frozenset({"schema", "trace"}): dict(sft_data=f"{JOINT_FILES}/sft_schema_trace.jsonl",
+        sft_sha256="6bf9cc97e0106dcbeaa60374e8aa3a5bfb07519a4a01d10494710578f77e39dd", expected_rows=6697, max_new_tokens=512),
+    frozenset({"len3072", "trace"}): dict(sft_data=f"{JOINT_FILES}/sft_len3072_trace.jsonl",
+        sft_sha256="5773c4b588d09dd74685589b6dfb1e39228c08104c4708408f179339d61bf47d", expected_rows=7155, max_new_tokens=512),
 }
 # What an evaluation after cal-A changes in the configuration of its run; data_sha256 as in data/manifest.json.
 SPLITS = {
