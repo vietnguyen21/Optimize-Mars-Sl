@@ -3,7 +3,7 @@ Builds the training files of the M32 screens `schema` and `trace` on Google Cola
 
 Output: <drive-root>/runs/m7-m32-data-seed42/<first 12 characters of the commit>/ with both files, the sheet of 50 outlines,
 report.json and qa.zip. Nothing is overwritten: a finished folder only prints its report, a cut build goes on.
---joint builds the two files for `schema` with `len3072` (without and with `trace`) in runs/m7-m32-joint-seed42/ instead.
+--joint builds the four files for two or three of `schema`, `len3072` and `trace` in runs/m7-m32-joint-seed42/ instead.
 
 Example:
   python scripts/build_screen_data.py
@@ -43,7 +43,7 @@ def unpack_databases(drive_root: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
-    parser.add_argument("--joint", action="store_true", help="the files for schema with len3072")
+    parser.add_argument("--joint", action="store_true", help="the files for two or three of schema, len3072 and trace")
     args = parser.parse_args()
     ensure_drive(args.drive_root)
     root, provenance = Path(args.drive_root), code_provenance()

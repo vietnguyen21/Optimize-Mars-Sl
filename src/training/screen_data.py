@@ -3,7 +3,8 @@
 Both hold exactly the rows the control keeps at 2,048 tokens, in the same order. `schema` changes only the field "schema";
 `trace` only adds "think_steps". See rich_schema.py and sql_trace.py for the two texts.
 
-build_joint writes the two files for `schema` with `len3072` (M33 P5): every filtered row is a candidate at 3,072 tokens.
+build_joint writes the files for two or three of `schema`, `len3072` and `trace` (M33 P5, M35), at 3,072 tokens. With
+`len3072` every filtered row is a candidate, else the rows the control keeps.
 """
 import csv
 import io
@@ -24,6 +25,7 @@ from src.training.train_sft_generator import CompletionOnlyDataCollator
 CONTROL_TOKENS = 2048
 SCHEMA_FILE, TRACE_FILE, SHEET_FILE, REPORT_FILE = 'sft_schema.jsonl', 'sft_trace.jsonl', 'trace_sheet.csv', 'report.json'
 JOINT_FILE, JOINT_TRACE_FILE = 'sft_schema_len3072.jsonl', 'sft_schema_len3072_trace.jsonl'
+SCHEMA_TRACE_FILE, LEN3072_TRACE_FILE = 'sft_schema_trace.jsonl', 'sft_len3072_trace.jsonl'
 QA_FILE = 'qa.zip'
 SHEET_ROWS, SHEET_SEED = 50, 42
 SHEET_HEAD = ('dòng (đếm từ 0 trong sft_train_filtered.jsonl)', 'database', 'câu hỏi', 'SQL mẫu', 'dàn ý',
@@ -137,6 +139,15 @@ def build_schema(rows, texts, lengths, limit=rich_schema.MAX_TOKENS, leave_out=F
         steps[step] += 1
         longest = max(longest, sizes[-1])
     return out, {'rows_over_limit_after_step': over, 'rows_by_final_step': steps, 'limit': limit, 'longest_example': longest}
+
+
+def build_plain(rows, lengths, limit=rich_schema.MAX_TOKENS):
+    """As build_schema with leave_out, but the schema text of the control stays, so only a whole row can be left out."""
+    sizes = {line: lengths(row)[0] for line, row in rows.items()}
+    out = {line: row for line, row in rows.items() if sizes[line] <= limit}
+    return out, {'rows_over_limit_after_step': {'schema of the control': len(rows) - len(out)},
+                 'rows_by_final_step': {'schema of the control': len(out)}, 'limit': limit,
+                 'longest_example': max(sizes[line] for line in out)}
 
 
 def trace_sheet(rows):
@@ -269,8 +280,8 @@ def build(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tokenizer
 
 def build_joint(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tokenizer, out_dir, provenance,
                 schema_path, schema_sha256):
-    """As build, for `schema` with `len3072`, without and with the outline. schema_path: the file of the `schema` screen,
-    read only to count the rows that keep its text.
+    """As build, for the four sets of two or three of `schema`, `len3072` and `trace`. schema_path: the file of the
+    `schema` screen, read only to count the rows that keep its text.
 
     The outline counts towards the limit and is never dropped: M33 P5 names values, descriptions, then the row."""
     out = Path(out_dir)
@@ -286,15 +297,17 @@ def build_joint(sft_path, sft_sha256, expected, data_dir, db_dir, bird_root, tok
     print(f'{len(rows)} rows, {len(by_db)} databases', flush=True)
     traced, trace_counts = build_trace(rows, db_dir, lengths, limit=math.inf)
     texts, files = saved_texts(by_db, out, db_dir, bird_root), {}
-    for name, candidates in ((JOINT_FILE, rows), (JOINT_TRACE_FILE, traced)):
+    for name, candidates in ((JOINT_FILE, rows), (JOINT_TRACE_FILE, traced),
+                             (SCHEMA_TRACE_FILE, {line: traced[line] for line in control}), (LEN3072_TRACE_FILE, traced)):
         print(f'building {name}', flush=True)
-        built, counts = build_schema(candidates, texts, lengths, leave_out=True)
+        built, counts = (build_plain(candidates, lengths) if name == LEN3072_TRACE_FILE else
+                         build_schema(candidates, texts, lengths, leave_out=True))
         write_once(out / name, jsonl(built.values()))
         sizes = [lengths(row) for row in built.values()]
         longest = max(completion for _, completion in sizes)
-        left_out = Counter(row['db_id'] for line, row in rows.items() if line not in built)
+        left_out = Counter(row['db_id'] for line, row in candidates.items() if line not in built)
         files[name] = dict(
-            counts, rows=len(built), sha256=dataset_fingerprint(out / name), rows_left_out=left_out.total(),
+            counts, candidates=len(candidates), rows=len(built), sha256=dataset_fingerprint(out / name), rows_left_out=left_out.total(),
             rows_left_out_by_database=dict(sorted(left_out.items())), rows_the_control_drops=len(built.keys() - control.keys()),
             rows_with_the_text_of_the_schema_screen=sum(built[line]['schema'] == row['schema'] for line, row in screen.items() if line in built),
             rows_with_outline=sum('think_steps' in row for row in built.values()),

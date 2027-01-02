@@ -20,6 +20,10 @@ final-jepa and final-nojepa train the final recipe with and without the JEPA los
 named in final_recipe.json; both names refuse to run until the state in that file is "frozen".
 Outputs: <drive-root>/runs/m3-final-<jepa|nojepa>-seed<seed>/ and runs/m5-eval-final-<jepa|nojepa>-seed<seed>/.
 
+The 16 runs of M35 are named m35-<factors>, factors in the order cosine, chat, schema, len3072, trace, each with the one
+seed of CELLS. Outputs: <drive-root>/runs/m3-m35-<factors>-seed<seed>/ and runs/m5-eval-m35-<factors>-seed<seed>/.
+m35-mem is mem3072 for all five factors together: the longest rows of their joint file, no score.
+
 --split cal_b or bird_dev evaluates a finished final run (cal_b also the finished control, seed 42) on that split and
 trains nothing. The training and the cal-A 662 evaluation must be finished, with the same commit and configuration; the
 control may also be the stored one (CONTROL_CODE).
@@ -31,6 +35,7 @@ Example:
   python scripts/colab/run_screen.py --screen control --seed 43
   python scripts/colab/run_screen.py --screen final-jepa --seed 43
   python scripts/colab/run_screen.py --screen final-jepa --seed 43 --split bird_dev
+  python scripts/colab/run_screen.py --screen m35-cosine-chat-schema --seed 43
   python scripts/colab/run_screen.py --screen cosine --cpu-check   # same flow, tiny random model, no Drive or GPU
 """
 
@@ -102,12 +107,24 @@ CONTROL_SEEDS = (SEED, 43, 44)  # T97-S: the control is repeated, no screen is.
 # The final recipe (T100): its two arms differ in this value only.
 FINAL = {"final-jepa": CONTROL["lambda_jepa"], "final-nojepa": 0}
 FINAL_FACTORS = ("cosine", "epoch2", "schema", "trace", "len3072", "chat")
+# M35: every combination of an odd number of the five factors. Each factor is in 8 runs, 4 per seed; seed 43 holds the runs
+# with both or none of cosine and chat, so that pair cannot be told from the seed.
+M35_FACTORS = ("cosine", "chat", "schema", "len3072", "trace")
+CELLS = {
+    **dict.fromkeys(("m35-schema", "m35-trace", "m35-len3072", "m35-schema-len3072-trace", "m35-cosine-chat-schema",
+                     "m35-cosine-chat-trace", "m35-cosine-chat-len3072", "m35-cosine-chat-schema-len3072-trace"), 43),
+    **dict.fromkeys(("m35-cosine", "m35-cosine-schema-trace", "m35-cosine-schema-len3072", "m35-cosine-len3072-trace",
+                     "m35-chat", "m35-chat-schema-trace", "m35-chat-schema-len3072", "m35-chat-len3072-trace"), 44),
+}
+MEMORY_CHECKS = ("mem3072", "m35-mem")
 OWN_DATA = {"schema", "trace", "len3072"}  # Each has its own training rows; together they need a file of JOINT_DATA.
 # Built by scripts/build_screen_data.py --joint. None: not built and checked yet, so the set is refused.
 JOINT_DATA = {
     frozenset({"schema", "len3072"}): dict(sft_data=None, sft_sha256=None, expected_rows=None),
     # max_new_tokens: output_cap of this file in report.json.
     frozenset({"schema", "len3072", "trace"}): dict(sft_data=None, sft_sha256=None, expected_rows=None, max_new_tokens=None),
+    frozenset({"schema", "trace"}): dict(sft_data=None, sft_sha256=None, expected_rows=None, max_new_tokens=None),
+    frozenset({"len3072", "trace"}): dict(sft_data=None, sft_sha256=None, expected_rows=None, max_new_tokens=None),
 }
 # What an evaluation after cal-A changes in the configuration of its run; data_sha256 as in data/manifest.json.
 SPLITS = {
@@ -148,7 +165,7 @@ def read_recipe() -> Dict[str, object]:
 
 
 def final_config(name: str, seed: int, recipe: Dict[str, object]) -> Dict[str, object]:
-    """The control with every factor of the frozen recipe. The step counts follow from the rows and the M34 rule."""
+    """The control with every factor of the frozen recipe."""
     if seed not in CONTROL_SEEDS:
         raise SystemExit(f"Refusing {name} with seed {seed}: the final recipe runs with seeds {CONTROL_SEEDS}.")
     factors = recipe["factors"]
@@ -158,6 +175,12 @@ def final_config(name: str, seed: int, recipe: Dict[str, object]) -> Dict[str, o
     refused = [factor for factor in factors if factor not in FINAL_FACTORS]
     if refused or not factors or len(set(factors)) != len(factors):
         raise SystemExit(f"Refusing {name}: {factors} must be one or more different names of {FINAL_FACTORS}.")
+    return {**combined_config(name, factors), "seed": seed, "lambda_jepa": FINAL[name], "factors": factors,
+            "recipe_sha256": recipe["sha256"]}
+
+
+def combined_config(name: str, factors: List[str]) -> Dict[str, object]:
+    """The control with every factor of the list. The step counts follow from the rows and the M34 rule."""
     own = OWN_DATA & set(factors)
     joint: Dict[str, object] = JOINT_DATA.get(frozenset(own), {})
     if len(own) > 1 and not joint:
@@ -174,8 +197,7 @@ def final_config(name: str, seed: int, recipe: Dict[str, object]) -> Dict[str, o
                 continue  # Set below for the combination.
             if changes.setdefault(key, value) != value:
                 raise SystemExit(f"Refusing {name}: two factors of {factors} set {key} to different values.")
-    config = {**CONTROL, **changes, **joint, "seed": seed, "lambda_jepa": FINAL[name],
-              "factors": factors, "recipe_sha256": recipe["sha256"]}
+    config = {**CONTROL, **changes, **joint}
     # M34: epoch2 with cosine is one fresh run of two epochs; one decay to the last step, warm-up 5 % of the steps.
     config["max_steps"] = math.ceil(config["expected_rows"] / config["accumulation"]) * (2 if "epoch2" in factors else 1)
     if "cosine" in factors:
@@ -186,9 +208,17 @@ def final_config(name: str, seed: int, recipe: Dict[str, object]) -> Dict[str, o
 def screen_config(name: str, seed: int = SEED, recipe: Optional[Dict[str, object]] = None) -> Dict[str, object]:
     if name in FINAL:
         return final_config(name, seed, recipe or read_recipe())
+    if name in CELLS:
+        if seed != CELLS[name]:
+            raise SystemExit(f"Refusing {name} with seed {seed}: M35 runs it with seed {CELLS[name]} only.")
+        factors = name.split("-")[1:]
+        return {**combined_config(name, factors), "seed": seed, "factors": factors}
     if seed != SEED and (name != "control" or seed not in CONTROL_SEEDS):
         raise SystemExit(f"Refusing {name} with seed {seed}: only the control runs with seeds {CONTROL_SEEDS}, "
                          f"everything else with {SEED}.")
+    if name == "m35-mem":  # 5 % of three steps: no warm-up.
+        config = combined_config(name, list(M35_FACTORS))
+        return {**config, **MEM3072, "fitting_rows": config["expected_rows"], "warmup_steps": 0, "factors": list(M35_FACTORS)}
     config = {**CONTROL, **RUNS[name], "seed": seed}
     if config["sft_data"] is None or config["max_new_tokens"] is None:
         raise SystemExit(f"Screen {name} is not ready: its data file and settings are not fixed yet.")
@@ -204,7 +234,7 @@ def split_config(name: str, config: Dict[str, object], split: str) -> Dict[str, 
 
 
 def run_name(name: str, seed: object) -> str:
-    return f"{name if name in FINAL else f'm32-{name}'}-seed{seed}"
+    return f"{name if name in FINAL or name.startswith('m35-') else f'm32-{name}'}-seed{seed}"
 
 
 def train_run_id(name: str, seed: object = SEED) -> str:
@@ -617,9 +647,9 @@ def longest_rows(rows: List[Dict[str, object]], tokenizer, count: int, limit: in
                 prompt_line=-max(prompts)[1], prompt_tokens=max(prompts)[0])
 
 
-def pick_mem3072_rows(root: str, tokenizer=None) -> None:
+def pick_mem3072_rows(root: str, name: str, tokenizer=None) -> None:
     """Writes longest_rows.jsonl (training input) and longest_rows.json (lengths) into the run folder."""
-    root, config = Path(root), screen_config("mem3072")
+    root, config = Path(root), screen_config(name)
     if tokenizer is None:
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(config["generator"], revision=config["model_revision"])
@@ -628,13 +658,13 @@ def pick_mem3072_rows(root: str, tokenizer=None) -> None:
     if picked["fitting_rows"] != config["fitting_rows"]:
         raise SystemExit(f"{picked['fitting_rows']} rows fit {config['max_length']} tokens, expected "
                          f"{config['fitting_rows']}; stop and report")
-    run_dir = root / "runs" / train_run_id("mem3072")
+    run_dir = root / "runs" / train_run_id(name)
     check_owner()
     (run_dir / "longest_rows.jsonl").write_bytes(b"".join(source[i] + b"\n" for i in picked["lines"]))
     (run_dir / "longest_rows.json").write_text(json.dumps(picked), encoding="utf-8")
 
 
-def answer_longest_prompt(root: str, checkpoint: str) -> None:
+def answer_longest_prompt(root: str, name: str, checkpoint: str) -> None:
     """One answer with the trained weights, loaded as in the evaluation; writes generation.json into the run folder."""
     import types
     try:
@@ -644,7 +674,7 @@ def answer_longest_prompt(root: str, checkpoint: str) -> None:
     import torch
     from src.evaluation.generator_only import make_hf_generate_fn
     from src.training.runtime import load_causal_model
-    config, run_dir = screen_config("mem3072"), Path(root) / "runs" / train_run_id("mem3072")
+    config, run_dir = screen_config(name), Path(root) / "runs" / train_run_id(name)
     line = json.loads((run_dir / "longest_rows.json").read_text(encoding="utf-8"))["prompt_line"]
     source = [text for text in (Path(root) / str(config["sft_data"])).read_bytes().split(b"\n") if text]
     row = json.loads(source[line])
@@ -672,16 +702,16 @@ def training_memory(out: Path) -> Dict[str, object]:
                     ("peak_allocated_bytes", "peak_vram_bytes"), ("peak_reserved_bytes", "peak_reserved_bytes"))})
 
 
-def run_mem3072(config: Dict[str, object], root: Path, provenance: Dict[str, object], train: Callable[..., None],
+def run_mem3072(name: str, config: Dict[str, object], root: Path, provenance: Dict[str, object], train: Callable[..., None],
                 call: Callable[..., None]) -> None:
     """Trains on the longest rows, then answers the longest prompt. Only a GPU out-of-memory error means FAILED."""
-    run_dir, out = root / "runs" / train_run_id("mem3072"), training_dir(root, "mem3072")
+    run_dir, out = root / "runs" / train_run_id(name), training_dir(root, name)
     saved = run_dir / "memory.json"
-    with claim_run(run_dir, launch_record("mem3072", config, provenance)):
+    with claim_run(run_dir, launch_record(name, config, provenance)):
         report = readable_json(saved)
         if report is None:
-            if not all((run_dir / name).exists() for name in ("longest_rows.jsonl", "longest_rows.json")):
-                call("pick_mem3072_rows", str(root))
+            if not all((run_dir / file).exists() for file in ("longest_rows.jsonl", "longest_rows.json")):
+                call("pick_mem3072_rows", str(root), name)
             report = dict(result="MEM3072_OK", error=None)
             try:
                 checkpoint = finished_checkpoint(out, config["max_steps"])
@@ -689,12 +719,12 @@ def run_mem3072(config: Dict[str, object], root: Path, provenance: Dict[str, obj
                     for path in sorted(out.glob("checkpoint-*")):  # A resumed launch would not show its first steps.
                         set_aside(path, "replaced")
                     check_owner()
-                    train(train_run_id("mem3072"),
+                    train(train_run_id(name),
                           dict(training_env(config, root), SFT_DATA=(run_dir / "longest_rows.jsonl").as_posix()))
                     checkpoint = finished_checkpoint(out, config["max_steps"])
                     if checkpoint is None:
-                        raise SystemExit(f"Training of mem3072 ended before step {config['max_steps']}; read the executed notebook.")
-                call("answer_longest_prompt", str(root), str(checkpoint))
+                        raise SystemExit(f"Training of {name} ended before step {config['max_steps']}; read the executed notebook.")
+                call("answer_longest_prompt", str(root), name, str(checkpoint))
             except GpuOutOfMemory as exc:
                 report.update(result="MEM3072_FAILED", error=str(exc))
             generation = readable_json(run_dir / "generation.json") if report["error"] is None else None
@@ -704,7 +734,7 @@ def run_mem3072(config: Dict[str, object], root: Path, provenance: Dict[str, obj
             check_owner()
             saved.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2), flush=True)
-    line = f"{report['result']} {train_run_id('mem3072')} {saved}"
+    line = f"{report['result']} {train_run_id(name)} {saved}"
     if report["result"] != "MEM3072_OK":
         raise SystemExit(f"{line}: {report['error']}")
     print(line, flush=True)
@@ -764,11 +794,11 @@ def colab_evaluate_dev(root: Path, run: Callable[..., None] = checked_run) -> Ca
     return evaluate
 
 
-def colab_call(function: str, root: str, *args: str) -> None:
+def colab_call(function: str, root: str, name: str, *args: str) -> None:
     """One function of this module in its own process, which frees the GPU at its end."""
     code = f"import sys; from scripts.colab.run_screen import {function}; {function}(*sys.argv[1:])"
-    run_for_memory([sys.executable, "-c", code, root, *args], cwd=str(REPO),
-                   env=installed_env(str(Path(root) / "runs" / train_run_id("mem3072"))))
+    run_for_memory([sys.executable, "-c", code, root, name, *args], cwd=str(REPO),
+                   env=installed_env(str(Path(root) / "runs" / train_run_id(name))))
 
 
 # --------------------------------------------------------------------------- CPU check
@@ -782,7 +812,7 @@ def tiny_config(config: Dict[str, object]) -> Dict[str, object]:
     tiny = dict(config, sft_data="sft.jsonl", sprime_file="s_prime.jsonl", expected_rows=8, accumulation=2, save_steps=2,
                 max_steps=int(config["max_steps"]) * 4 // 838, warmup_steps=min(1, config["warmup_steps"]),
                 max_new_tokens=8)
-    if "fitting_rows" in config:  # mem3072 keeps its steps.
+    if "fitting_rows" in config:  # A memory check keeps its steps.
         return dict(tiny, max_steps=3, expected_rows=6, fitting_rows=8)
     # check20 keeps its shape: one save, halfway.
     return dict(tiny, max_steps=6, save_steps=3, dropped_rows=0) if "dropped_rows" in config else tiny
@@ -864,7 +894,7 @@ def cpu_check(name: str, seed: int = SEED, split: Optional[str] = None) -> None:
     from scripts.eval_generator_only import parse_args, run_eval_generator_only
     from src.evaluation import generator_only
     cuts = ({"evaluate"} if split or name in DIAGNOSTICS else {"train", "evaluate"} if name in FACTORS or name in FINAL
-            else set())
+            or name in CELLS else set())
 
     def cut_once(part: str, call: Callable, at: int) -> Callable:
         calls = []
@@ -926,16 +956,16 @@ def cpu_check(name: str, seed: int = SEED, split: Optional[str] = None) -> None:
                     run_check20(config, root, code_provenance(), train)
                 print("CPU_CHECK_OK check20 (tiny random model: not a result)", flush=True)
                 return
-            if name == "mem3072":
+            if name in MEMORY_CHECKS:
                 def call(function: str, *args: str) -> None:  # The trained model has no LoRA adapter to load here.
-                    with patch.dict(MEM3072, sft_data="sft.jsonl", expected_rows=6, fitting_rows=8):
+                    with patch.dict(globals(), screen_config=lambda name: config):
                         if function == "pick_mem3072_rows":
                             pick_mem3072_rows(*args, tokenizer=tiny_model()[1])
                         else:
                             (root / "runs" / train_run_id(name) / "generation.json").write_text('{"gpu": null}')
                 for _ in range(2):  # The second time it only prints the saved report.
-                    run_mem3072(config, root, code_provenance(), train, call)
-                print("CPU_CHECK_OK mem3072 (tiny random model: no memory measured, no answer generated)", flush=True)
+                    run_mem3072(name, config, root, code_provenance(), train, call)
+                print(f"CPU_CHECK_OK {name} (tiny random model: no memory measured, no answer generated)", flush=True)
                 return
             if config["start_from"] or name in DIAGNOSTICS:
                 kept, cuts = cuts, set()
@@ -963,8 +993,8 @@ def cpu_check(name: str, seed: int = SEED, split: Optional[str] = None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--screen", required=True, choices=[*RUNS, *FINAL], help="a screen, or one of the names above")
-    parser.add_argument("--seed", type=int, default=SEED, help="43 or 44: the control and the final recipe only")
+    parser.add_argument("--screen", required=True, choices=[*RUNS, *FINAL, *CELLS, "m35-mem"], help="a screen, or one of the names above")
+    parser.add_argument("--seed", type=int, default=SEED, help="43 or 44: the control, the final recipe and the runs of M35 only")
     parser.add_argument("--split", choices=list(SPLITS), help="evaluate a finished run on this split instead; trains nothing")
     parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
     parser.add_argument("--cpu-check", action="store_true", help="tiny model in a temporary folder; writes nothing to Drive")
@@ -984,11 +1014,11 @@ def main() -> None:
                   colab_evaluate_dev(root) if args.split == "bird_dev" else colab_evaluate)
     elif args.screen == "check20":
         run_check20(config, root, provenance, colab_train(root))
-    elif args.screen == "mem3072":
+    elif args.screen in MEMORY_CHECKS:
         import torch
         if torch.cuda.get_device_name(0) != "Tesla T4":
             raise SystemExit(f"The memory check is for a Tesla T4, not {torch.cuda.get_device_name(0)}.")
-        run_mem3072(config, root, provenance, colab_train(root, run_for_memory), colab_call)
+        run_mem3072(args.screen, config, root, provenance, colab_train(root, run_for_memory), colab_call)
     elif args.screen in DIAGNOSTICS:
         run_diagnostic(args.screen, config, root, provenance, colab_evaluate)
     else:

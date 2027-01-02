@@ -451,6 +451,7 @@ class JointWorld(World):
 
 class TestJoint(JointWorld):
     PLAIN, TRACE = screen_data.JOINT_FILE, screen_data.JOINT_TRACE_FILE
+    SCHEMA_TRACE, LEN_TRACE = screen_data.SCHEMA_TRACE_FILE, screen_data.LEN3072_TRACE_FILE
 
     def test_the_rule_drops_values_then_descriptions_then_the_row(self):
         for line, over in ((56, 0), (57, 1), (58, 2), (59, 3)):
@@ -490,6 +491,43 @@ class TestJoint(JointWorld):
         self.assertEqual((item["rows"], item["rows_left_out"], item["rows_with_outline"], item["longest_completion"], item["output_cap"]),
                          (58, 2, 56, longest, screen_data.output_cap(longest)))
         self.assertEqual(report["candidates_without_outline"], dict(unparsable=1, unresolved=1))
+
+    def test_schema_with_trace_holds_the_rows_of_the_control(self):
+        # With this limit the control keeps 56 and 57 too: with their outline one loses the values, the other the descriptions.
+        limit = self.lengths(self.rows[57])[0]
+        with patch.object(screen_data, "CONTROL_TOKENS", limit):
+            item = self.joint(expected=(58, 2))["files"][self.SCHEMA_TRACE]
+        rows, three = self.read(self.SCHEMA_TRACE), self.read(self.TRACE)
+        self.assertEqual(rows, {line: three[line] for line in range(58)})  # Same rule, other candidates.
+        seen = [("example: [" in rows[line]["schema"], "full, name" in rows[line]["schema"]) for line in (0, 56, 57)]
+        self.assertEqual(seen, [(True, True), (False, True), (False, False)])
+        self.assertEqual([item[k] for k in ("candidates", "rows", "rows_left_out", "rows_the_control_drops", "rows_with_outline")],
+                         [58, 58, 0, 0, 56])
+
+    def test_schema_with_trace_leaves_out_a_row_that_never_fits(self):
+        limit = self.lengths(self.rows[58])[0]
+        with patch.object(screen_data, "CONTROL_TOKENS", limit):
+            item = self.joint(expected=(59, 1))["files"][self.SCHEMA_TRACE]
+        self.assertEqual(list(self.read(self.SCHEMA_TRACE)), [*range(58)])  # 58 fits only without its outline.
+        self.assertEqual((item["candidates"], item["rows_left_out_by_database"]), (59, dict(shop=1)))
+
+    def test_len3072_with_trace_keeps_the_schema_of_the_control(self):
+        # 0 fits with its outline to the token, 3 by one token not; neither is shortened.
+        for line, over in ((0, 0), (3, 1)):
+            row = self.rows[line]
+            outline = screen_data.build_trace({line: row}, self.root / "db", self.lengths, limit=10 ** 9)[0][line]
+            row["question"] += " x" * (3072 - self.lengths(outline)[0] + over)
+        self.sft.write_bytes(screen_data.jsonl(self.rows))
+        item = self.joint(expected=(54, 6))["files"][self.LEN_TRACE]
+        rows, source = self.read(self.LEN_TRACE), dict(enumerate(self.rows))
+        fits = [line for line in range(60) if line != 3 and line in rows]
+        self.assertEqual(list(rows), fits)
+        self.assertEqual(self.lengths(rows[0])[0], 3072)
+        for line, row in rows.items():
+            self.assertEqual({k: v for k, v in row.items() if k != "think_steps"}, source[line])
+        self.assertEqual([line for line, row in rows.items() if "think_steps" not in row], [1, 2])
+        self.assertTrue(all(self.lengths(row)[0] <= 3072 for row in rows.values()))
+        self.assertEqual([item[k] for k in ("candidates", "rows", "longest_example", "rows_left_out")], [60, len(rows), 3072, 60 - len(rows)])
 
     def test_a_name_in_single_quotes_does_not_stop_the_build(self):
         self.rows[56]["answer"] = "SELECT T1.'name' FROM person AS T1"  # Only the joint files hold this row.
@@ -553,7 +591,7 @@ class TestJoint(JointWorld):
             screen_data.build(*self.inputs((56, 4), "screens_b"))
         path = self.root / "screens_b" / screen_data.SCHEMA_FILE
         self.joint("b", schema_path=path, schema_sha256=screen_data.dataset_fingerprint(path))
-        for name in (self.PLAIN, self.TRACE):
+        for name in (self.PLAIN, self.TRACE, self.SCHEMA_TRACE, self.LEN_TRACE):
             a, b = self.read(name, "a"), self.read(name, "b")
             self.assertEqual({line: row["schema"] for line, row in a.items()}, {line: row["schema"] for line, row in b.items()})
             self.assertFalse([line for line, row in b.items() if "in question: ['Ann Lee']" in row["schema"]])
@@ -593,13 +631,13 @@ class TestJoint(JointWorld):
         self.assertFalse((self.root / "joint" / "report.json").exists())
         with patch.object(screen_data, "database_texts", side_effect=AssertionError("scanned again")):
             self.assertEqual(self.joint(), whole)
-        for name in (self.PLAIN, self.TRACE, "report.json"):
+        for name in (self.PLAIN, self.TRACE, self.SCHEMA_TRACE, self.LEN_TRACE, "report.json"):
             self.assertEqual(*[(self.root / out / name).read_bytes() for out in ("joint", "whole")])
         (self.root / "joint" / "qa.zip").unlink()
         with patch.object(screen_data, "build_trace", side_effect=AssertionError("built again")):
             self.assertEqual(self.joint(), whole)
         with zipfile.ZipFile(self.root / "joint" / "qa.zip") as z:
-            self.assertLessEqual({self.PLAIN, self.TRACE, "report.json", "databases/shop.json"}, set(z.namelist()))
+            self.assertLessEqual({self.PLAIN, self.TRACE, self.SCHEMA_TRACE, self.LEN_TRACE, "report.json", "databases/shop.json"}, set(z.namelist()))
         (self.root / "joint" / self.TRACE).write_bytes(b"other")
         with self.assertRaisesRegex(SystemExit, "differs from its report"):
             self.joint()

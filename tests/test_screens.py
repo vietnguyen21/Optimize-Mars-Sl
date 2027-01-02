@@ -397,10 +397,10 @@ class TestFinalRecipe(unittest.TestCase):
         for factors, message in (
                 ((), "one or more different names"), (("cosine", "cosine"), "one or more different names"),
                 *(((name, "cosine"), "one or more different names") for name in ("control", "rank64", "longcot", "fp16", "gold_tables", "check20", "mem3072", "other")),
-                (("schema", "trace"), "joint data file for .*'schema', 'trace'.* is missing"),
+                (("schema", "trace"), "joint data file for .*'schema', 'trace'.* is not pinned yet"),
                 (("len3072", "schema", "cosine"), "joint data file for .*'len3072', 'schema'.* is not pinned yet. Nothing was written"),
                 (("len3072", "schema", "trace"), "joint data file for .*'len3072', 'schema', 'trace'.* is not pinned yet"),
-                (("len3072", "trace"), "joint data file for .*'len3072', 'trace'.* is missing"),  # sft_trace.jsonl has 6,697 rows.
+                (("len3072", "trace"), "joint data file for .*'len3072', 'trace'.* is not pinned yet"),  # sft_trace.jsonl has 6,697 rows.
                 (("epoch2",), "epoch2 without cosine"), (("chat", "epoch2"), "epoch2 without cosine")):
             for name in rs.FINAL:
                 with self.subTest(factors), self.assertRaisesRegex(SystemExit, message):
@@ -428,7 +428,7 @@ class TestFinalRecipe(unittest.TestCase):
 
     def test_an_unpinned_joint_file_stops_every_run_before_drive(self):
         joint = {key: dict.fromkeys(values) for key, values in rs.JOINT_DATA.items()}
-        for factors in ('"len3072", "schema"', '"trace", "schema", "chat", "len3072"'):
+        for factors in ('"schema", "trace"', '"trace", "len3072", "cosine"', '"len3072", "schema"', '"trace", "schema", "chat", "len3072"'):
             with patch.object(rs, "JOINT_DATA", joint):
                 self.assertFileRefused(f'{{"state": "frozen", "factors": [{factors}]}}', "not pinned yet")
         pair = frozenset({"schema", "len3072"})
@@ -439,7 +439,7 @@ class TestFinalRecipe(unittest.TestCase):
 
     def test_a_pinned_joint_file_gives_data_rows_and_steps(self):
         pair, three = frozenset({"schema", "len3072"}), frozenset({"schema", "len3072", "trace"})
-        self.assertEqual(set(rs.JOINT_DATA), {pair, three})
+        self.assertEqual(set(rs.JOINT_DATA), {pair, three, frozenset({"schema", "trace"}), frozenset({"len3072", "trace"})})
         pinned = {pair: dict(sft_data="runs/j/a.jsonl", sft_sha256="a", expected_rows=6993),
                   three: dict(sft_data="runs/j/b.jsonl", sft_sha256="b", expected_rows=6985, max_new_tokens=576)}
         for key, values in pinned.items():
@@ -461,7 +461,7 @@ class TestFinalRecipe(unittest.TestCase):
                 options = dict(zip(args[::2], args[1::2]))
                 self.assertEqual([options[k] for k in ("--schema-mode", "--max-prompt-length", "--max-new-tokens")],
                                  ["sprime_rich", "3072", str(values.get("max_new_tokens", 256))])
-            for other in (("schema", "trace"), ("trace", "len3072")):
+            for other in (("schema", "trace"), ("trace", "len3072")):  # Not in this table.
                 with self.assertRaisesRegex(SystemExit, "is missing"):
                     self.config(*other)
 
@@ -532,6 +532,167 @@ class TestFinalRecipe(unittest.TestCase):
         for other in (dict(config, recipe_sha256="other"), dict(config, factors=["chat"])):
             with self.assertRaisesRegex(SystemExit, "another config"):
                 run(other)
+
+
+# Made-up pins of the four joint files: rows and output cap differ per file, so a mix-up changes a number below.
+PINS = {frozenset({"schema", "len3072"}): dict(sft_data="runs/j/sl.jsonl", sft_sha256="sl", expected_rows=6996),
+        frozenset({"schema", "len3072", "trace"}): dict(sft_data="runs/j/slt.jsonl", sft_sha256="slt", expected_rows=6979, max_new_tokens=512),
+        frozenset({"schema", "trace"}): dict(sft_data="runs/j/st.jsonl", sft_sha256="st", expected_rows=6601, max_new_tokens=576),
+        frozenset({"len3072", "trace"}): dict(sft_data="runs/j/lt.jsonl", sft_sha256="lt", expected_rows=7101, max_new_tokens=640)}
+
+
+class TestCells(unittest.TestCase):
+    """T112: the 16 runs of M35."""
+    # Copied from M35 in tasks/MEETINGS.md, not from the code.
+    MEETING = {43: "schema; trace; len3072; schema+trace+len3072; cosine+chat+schema; cosine+chat+trace; cosine+chat+len3072; "
+                   "cosine+chat+schema+trace+len3072",
+               44: "cosine; chat; cosine+schema+trace; cosine+schema+len3072; cosine+trace+len3072; "
+                   "chat+schema+trace; chat+schema+len3072; chat+trace+len3072"}
+    ORDER = ("cosine", "chat", "schema", "len3072", "trace")
+
+    def cells(self):
+        return {(seed, frozenset(cell.split("+"))) for seed, text in self.MEETING.items() for cell in text.split("; ")}
+
+    def main(self, *args):
+        with patch.object(sys, "argv", ["run_screen.py", *args]), contextlib.redirect_stderr(io.StringIO()):
+            rs.main()
+
+    def test_the_cells_are_those_of_the_meeting(self):
+        found = {(seed, frozenset(name.split("-")[1:])) for name, seed in rs.CELLS.items()}
+        self.assertEqual((found, len(found), len(rs.CELLS)), (self.cells(), 16, 16))
+        for factor in self.ORDER:
+            self.assertEqual([sum(seed == s and factor in cell for s, cell in found) for seed in (43, 44)], [4, 4], factor)
+        for name, seed in rs.CELLS.items():
+            text = "-".join(factor for factor in self.ORDER if factor in name.split("-"))
+            self.assertEqual((name, rs.train_run_id(name, seed), rs.evaluation_dir(Path("/d"), name, seed).name),
+                             (f"m35-{text}", f"m3-m35-{text}-seed{seed}", f"m5-eval-m35-{text}-seed{seed}"))
+
+    def test_a_single_cell_is_the_screen_with_another_seed(self):
+        root, singles = Path("/d"), [name for name in rs.CELLS if name.count("-") == 1]
+        self.assertEqual(len(singles), 5)
+        for name in singles:
+            factor, seed = name[4:], rs.CELLS[name]
+            cell, screen = rs.screen_config(name, seed), rs.screen_config(factor)
+            self.assertEqual(cell, dict(screen, seed=seed, factors=[factor]))
+            self.assertEqual(rs.training_env(cell, root), dict(rs.training_env(screen, root), SEED=str(seed)))
+            new, old = [dict(zip(args[::2], args[1::2])) for args in (rs.evaluation_args(name, cell, root, root / "c"),
+                                                                      rs.evaluation_args(factor, screen, root, root / "c"))]
+            self.assertEqual({k: v for k, v in new.items() if old[k] != v}, {
+                "--seed": str(seed), "--run-dir": str(root / "runs" / f"m5-eval-m35-{factor}-seed{seed}")})
+
+    def test_every_cell_follows_the_rules_of_the_final_recipe(self):
+        schema = dict(max_length=3072, max_prompt_length=3072, schema_mode="sprime_rich")
+        frozen = {name: {k: rs.FACTORS[name][k] for k in ("sft_data", "sft_sha256")} for name in ("schema", "trace")}
+        # Data, rows / 8 rounded up, warm-up with cosine (5 %), limits; typed here, not read from the code.
+        rows = {"schema": dict(frozen["schema"], expected_rows=6697, max_steps=838, warm=42, **schema),
+                "trace": dict(frozen["trace"], expected_rows=6697, max_steps=838, warm=42, max_new_tokens=512),
+                "len3072": dict(expected_rows=7176, max_steps=897, warm=45, max_length=3072), "": dict(max_steps=838, warm=42),
+                "schema+len3072": dict(PINS[frozenset({"schema", "len3072"})], max_steps=875, warm=44, **schema),
+                "schema+len3072+trace": dict(PINS[frozenset({"schema", "len3072", "trace"})], max_steps=873, warm=44, **schema),
+                "schema+trace": dict(PINS[frozenset({"schema", "trace"})], max_steps=826, warm=41, **schema),
+                "len3072+trace": dict(PINS[frozenset({"len3072", "trace"})], max_steps=888, warm=44, max_length=3072)}
+        with patch.object(rs, "JOINT_DATA", PINS):
+            for name, seed in rs.CELLS.items():
+                factors = name.split("-")[1:]
+                expected = dict(rs.CONTROL, **rows["+".join(f for f in factors if f in rs.OWN_DATA)], seed=seed, factors=factors)
+                warm = expected.pop("warm")
+                if "cosine" in factors:
+                    expected.update(lr_schedule="cosine", warmup_steps=warm)
+                if "chat" in factors:
+                    expected.update(prompt_format="v2chat")
+                config = rs.screen_config(name, seed)
+                self.assertEqual(config, expected, name)
+                self.assertEqual((config["lambda_jepa"], config["split"], config["lora_rank"]), (0.1, "cal_a662", 16))
+                recipe = rs.screen_config("final-jepa", seed, dict(state="frozen", factors=factors, sha256="r"))
+                self.assertEqual(dict(config, recipe_sha256="r"), recipe)
+
+    def test_everything_else_is_refused_before_drive(self):
+        with patch.multiple(rs, JOINT_DATA=PINS, ensure_drive=None, check_inputs=None, run_screen=None, run_split=None):
+            for name, seed in rs.CELLS.items():
+                for other in {42, 43, 44, 45} - {seed}:
+                    with self.assertRaisesRegex(SystemExit, f"^Refusing {name} with seed {other}: M35 runs it with seed {seed} only"):
+                        self.main("--screen", name, "--seed", str(other))
+                for split in rs.SPLITS:
+                    with self.assertRaisesRegex(SystemExit, f"^Refusing {name} with seed {seed} on {split}"):
+                        self.main("--screen", name, "--seed", str(seed), "--split", split)
+            for size in range(6):
+                for factors in itertools.combinations(self.ORDER, size):
+                    if f"m35-{'-'.join(factors)}" not in rs.CELLS:
+                        with self.assertRaises(SystemExit) as refusal:
+                            self.main("--screen", f"m35-{'-'.join(factors)}", "--seed", "43")
+                        self.assertEqual(refusal.exception.code, 2)  # Not a name of the parser.
+            for name in ("m35-chat-cosine-schema", "m35-epoch2", "m35-rank64", "m35-cosine-cosine-chat", "m35-Cosine"):
+                with self.assertRaises(SystemExit):
+                    self.main("--screen", name, "--seed", "43")
+
+    def test_a_cell_without_a_pinned_file_is_refused_before_drive(self):
+        joint = {key: dict.fromkeys(values) for key, values in PINS.items()}
+        refused = []
+        with patch.multiple(rs, JOINT_DATA=joint, ensure_drive=None):
+            for name, seed in [*rs.CELLS.items(), ("m35-mem", 42)]:
+                try:
+                    rs.screen_config(name, seed)
+                except SystemExit:
+                    refused.append(name)
+                    with self.assertRaisesRegex(SystemExit, f"^Refusing {name}: the joint data file .* not pinned yet. Nothing was written"):
+                        self.main("--screen", name, "--seed", str(seed))
+        self.assertEqual(len(refused), 9)  # Two or three of schema, len3072 and trace: 8 cells and the memory check.
+
+    def test_a_cell_runs_in_its_own_folders_and_keeps_its_configuration(self):
+        name, commit = "m35-cosine-chat-len3072", dict(commit="c", code_hash="h")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root, config = Path(tmp), rs.screen_config(name, 43)
+
+            def train(run_id, env):
+                self.assertEqual((run_id, env["SEED"], env["PROMPT_FORMAT"], env["WARMUP_STEPS"]), (f"m3-{name}-seed43", "43", "v2chat", "45"))
+                out = rs.training_dir(root, name, 43)
+                save_valid_checkpoint(out, 897)
+                (out / "metrics.jsonl").write_text(json.dumps(dict(event="finished", optimizer_steps=897)) + "\n")
+            results = rs.run_screen(name, config, root, commit, train, lambda args: write_results(Path(args[1], "cal_a662", "sprime")))
+            self.assertEqual(rs.run_screen(name, config, root, commit, None, None), results)  # Finished: nothing runs again.
+            self.assertEqual({p.name for p in (root / "runs").iterdir()}, {f"m3-{name}-seed43", f"m5-eval-{name}-seed43"})
+            with self.assertRaisesRegex(SystemExit, "another commit"):
+                rs.run_screen(name, config, root, dict(commit, commit="d"), None, None)
+
+    def test_the_memory_check_holds_all_five_factors(self):
+        with patch.object(rs, "JOINT_DATA", PINS):
+            check, cell = rs.screen_config("m35-mem"), rs.screen_config("m35-cosine-chat-schema-len3072-trace", 43)
+        self.assertEqual({k: v for k, v in check.items() if cell.get(k, "absent") != v},
+                         dict(seed=42, max_steps=3, save_steps=2, expected_rows=24, fitting_rows=6979, warmup_steps=0))
+        self.assertEqual((check["max_new_tokens"], check["prompt_format"], check["max_prompt_length"]), (512, "v2chat", 3072))
+        self.assertEqual(rs.train_run_id("m35-mem"), "m3-m35-mem-seed42")
+
+    def test_the_memory_check_reads_the_joint_file(self):
+        rows = [dict(question="q" * n, schema="s", answer="a") for n in (5, 50, 9)]
+        pins = {key: dict(values, expected_rows=3) for key, values in PINS.items()}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(rs, "JOINT_DATA", pins), patch.dict(rs.MEM3072, expected_rows=2):
+            root = Path(tmp)
+            data, run_dir = root / "runs" / "j" / "slt.jsonl", root / "runs" / "m3-m35-mem-seed42"
+            data.parent.mkdir(parents=True)
+            run_dir.mkdir()
+            data.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            rs.pick_mem3072_rows(str(root), "m35-mem", ByteTokenizer())
+            picked = [json.loads(line) for line in (run_dir / "longest_rows.jsonl").read_text().splitlines()]
+            self.assertEqual(picked, [rows[1], rows[2]])
+            with patch.object(rs, "run_for_memory") as run, patch.object(rs, "installed_env", lambda run_dir: run_dir):
+                rs.colab_call("answer_longest_prompt", str(root), "m35-mem", "c")
+            self.assertEqual((run.call_args.args[0][3:], run.call_args.kwargs["env"]), ([str(root), "m35-mem", "c"], str(run_dir)))
+
+    @unittest.skipIf(torch is None, "PyTorch not installed")
+    def test_cpu_mode_with_the_real_factor_lists(self):
+        try:
+            import tokenizers, transformers  # noqa: F401,E401
+        except ImportError:
+            self.skipTest("Transformers required")
+        code = ("import sys; from scripts.colab import run_screen as rs\n"
+                "for values in rs.JOINT_DATA.values(): values.update({k: 512 if k == 'max_new_tokens' else 6979 if k == 'expected_rows' else 'x' for k in values})\n"
+                "rs.cpu_check(sys.argv[1], int(sys.argv[2]))")
+        for name, seed, cuts in (("m35-cosine-chat-schema-len3072-trace", 43, 2), ("m35-cosine-len3072-trace", 44, 2), ("m35-mem", 42, 0)):
+            result = subprocess.run([sys.executable, "-c", code, name, str(seed)], capture_output=True, text=True, encoding="utf-8",
+                                    cwd=REPO, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            self.assertEqual(result.stdout.count("simulated cut"), cuts)
+            self.assertIn(f"CPU_CHECK_OK {name} ", result.stdout)
 
 
 class TestRunScreen(unittest.TestCase):
@@ -967,7 +1128,7 @@ class TestRunScreen(unittest.TestCase):
     def mem3072(self, train=None, call=None):
         config = rs.screen_config("mem3072")
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            rs.run_mem3072(config, self.root, self.PROVENANCE, train, call)
+            rs.run_mem3072("mem3072", config, self.root, self.PROVENANCE, train, call)
         return output.getvalue()
 
     def mem3072_parts(self, train_error=None, answer_error=None):
@@ -989,7 +1150,8 @@ class TestRunScreen(unittest.TestCase):
                 f.write(json.dumps(dict(event="finished", optimizer_steps=3)) + "\n")
             save_valid_checkpoint(out, 3)
 
-        def call(function, root, *args):
+        def call(function, root, name, *args):
+            self.assertEqual(name, "mem3072")
             calls.append(function)
             if function == "pick_mem3072_rows":
                 (run_dir / "longest_rows.jsonl").write_text("{}\n")
@@ -1076,6 +1238,7 @@ class TestRunScreen(unittest.TestCase):
             self.skipTest("Transformers required")
         for name, last, cuts in (("control --seed 43", 4, 2), ("epoch2", 8, 2), ("schema", 4, 2), ("trace", 4, 2), ("len3072", 4, 2), ("gold_tables", 4, 1), ("check20", None, 0),
                                  ("final-jepa --seed 43", 4, 2), ("final-nojepa --seed 44", 4, 2),
+                                 ("m35-cosine-chat-schema --seed 43", 4, 2),
                                  ("mem3072", None, 0)):
             result = subprocess.run([sys.executable, str(REPO / "scripts" / "colab" / "run_screen.py"), "--screen", *name.split(),
                                      "--cpu-check"], capture_output=True, text=True, encoding="utf-8", cwd=REPO,
