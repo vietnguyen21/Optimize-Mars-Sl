@@ -61,11 +61,14 @@ def read_schema(connection):
 
 
 def description_folder(bird_root, db_id):
-    """Description folder of a BIRD train database (cal-A and cal-B come from train); a missing folder stops."""
-    folder = Path(bird_root) / 'train' / 'train_databases' / db_id / 'database_description'
-    if not folder.is_dir():
-        raise FileNotFoundError(f'{folder} is missing: unpack train.zip again. The schema text is not built without descriptions')
-    return folder
+    """Description folder of a BIRD database, from train (cal-A and cal-B too) or dev; a missing folder stops."""
+    folders = [Path(bird_root) / parent / db_id / 'database_description'
+               for parent in ('train/train_databases', 'dev_20240627/dev_databases')]
+    found = next((folder for folder in folders if folder.is_dir()), None)
+    if found is None:
+        raise FileNotFoundError(f'{folders[0]} is missing, also in dev_20240627/dev_databases: unpack train.zip and dev.zip '
+                                'again. The schema text is not built without descriptions')
+    return found
 
 
 def description_file(folder, table):
