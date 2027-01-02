@@ -1248,6 +1248,17 @@ class TestRunScreen(unittest.TestCase):
             self.assertIn(f"CPU_CHECK_OK {name.split()[0]} " + (f"checkpoint-{last}" if last else ""), result.stdout)
             self.assertEqual("Training killed on purpose" in result.stdout, name == "check20")
 
+    @unittest.skipIf(torch is None, "PyTorch not installed")
+    def test_cpu_check_tokenizer_gives_only_qwen2_inputs(self):
+        try:
+            import tokenizers, transformers  # noqa: F401,E401
+        except ImportError:
+            self.skipTest("Transformers required")
+        tokenizer, names = rs.tiny_model()[1], ["input_ids", "attention_mask"]
+        self.assertEqual(set(tokenizer("SELECT 1")), set(names))
+        # Transformers 5 has these defaults already, so only this line fails there without the fix.
+        self.assertEqual(tokenizer.init_kwargs.get("model_input_names"), names)
+
 
 class TestRunOwner(unittest.TestCase):
     def setUp(self):
