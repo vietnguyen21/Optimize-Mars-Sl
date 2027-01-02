@@ -109,7 +109,7 @@ class TestArguments(Base):
                             after = read(rs.evaluation_args(name, rs.split_config(name, config, split), root, root / "c"))
                             self.assertEqual({k: v for k, v in after.items() if v != before[k]}, dict(
                                 split=split, sprime_file=str(export / file), train_data=[str(root / "data" / "train.jsonl")]))
-        self.assertEqual(seen, 210)  # 138 of T104 and 72 with a joint file.
+        self.assertEqual(seen, 282)  # 138 of T104 and 144 with a joint file.
 
     def test_control_on_cal_b(self):
         config = rs.screen_config("control")
