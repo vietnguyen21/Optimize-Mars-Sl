@@ -8,7 +8,7 @@ import time
 from src.training.grpo_reward import build_s4_gold_cache, open_s4_gold_cache
 from src.training.run_owner import check_owner
 from src.training.runtime import resolve_db
-from src.training.s4_data import load_verified_s2, read_jsonl, with_sft_schema
+from src.training.s4_data import S2_APPROVED_ROWS, load_verified_s2, read_jsonl, with_sft_schema
 from src.training.s4_pipeline import ensure_dbs, save_once, save_json_once, sha256
 
 
@@ -33,6 +33,11 @@ def sampling_order(n_rows):
     order = list(range(n_rows))
     random.Random(42).shuffle(order)
     return order
+
+
+def check_range(start, end, n_rows=S2_APPROVED_ROWS):
+    if not 0 <= start < end <= n_rows:
+        raise ValueError(f"Range [{start}, {end}) is not inside the {n_rows} approved S2 rows")
 
 
 def checked_checkpoint(checkpoint, prompt_format):
@@ -128,8 +133,7 @@ def sample_signal(rows, cache, db_dir, checkpoint, output, limit):
         raise RuntimeError("S4.3 sampling requires a GPU runtime")
     output = Path(output)
     checkpoint, checkpoint_sha = checked_checkpoint(checkpoint, "v2")
-    if not 1 <= limit <= len(rows):
-        raise ValueError("Pass@4 limit must be within the approved S2 source")
+    check_range(0, limit, len(rows))
     metadata = dict(checkpoint=str(checkpoint), checkpoint_sha256=checkpoint_sha, prompt_format="v2",
         schema_mode="full", seed=42, n_requested=limit, s2_sha256=cache.manifest["source_sha256"],
         gold_cache_sha256=cache.fingerprint)
@@ -164,8 +168,7 @@ def sample_part(rows, cache, db_dir, checkpoint, folder, start, end, commit, *, 
     import torch
     from src.evaluation.generator_only import _load_partial
 
-    if not 0 <= start < end <= len(rows):
-        raise ValueError(f"Range [{start}, {end}) is not inside the {len(rows)} approved S2 rows")
+    check_range(start, end, len(rows))
     checkpoint, checkpoint_sha = checked_checkpoint(checkpoint, prompt_format)
     settings = dict(checkpoint_sha256=checkpoint_sha, prompt_format=prompt_format,
         sft_data_sha256=sha256(sft_data) if sft_data else None, max_length=max_length,
@@ -251,10 +254,12 @@ def main():
         cache.validate_db_versions(args.db_dir)
         print(json.dumps(dict(cache.manifest, gold_cache_sha256=cache.fingerprint)))
         return
-    rows, cache = prepare(args.project, args.source, args.db_dir, args.cache_dir)
-    if args.mode == "signal":
+    if args.mode == "signal":  # Before prepare, which writes databases and the gold cache.
         if not args.checkpoint or not args.signal or args.limit is None:
             parser.error("signal requires --checkpoint, --signal and --limit")
+        check_range(0, args.limit)
+    rows, cache = prepare(args.project, args.source, args.db_dir, args.cache_dir)
+    if args.mode == "signal":
         report = sample_signal(rows, cache, args.db_dir, args.checkpoint, args.signal, args.limit)
     else:
         report = dict(cache.manifest, gold_cache_sha256=cache.fingerprint)

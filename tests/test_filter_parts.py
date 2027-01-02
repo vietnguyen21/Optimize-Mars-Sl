@@ -18,7 +18,7 @@ import zlib
 
 from scripts.colab import run_final_grpo as rf
 from scripts.colab import run_screen as rs
-from src.training import grpo_reward, s4_data
+from src.training import grpo_reward, run_owner, s4_data
 from src.training import s4_pass_at_4 as p4
 from src.training.runtime import build_prompt
 from src.training.train_grpo_generator import run_grpo_training
@@ -56,12 +56,14 @@ if torch is not None:
     class Policy(TinyPolicy):
         def __init__(self):
             super().__init__()
-            self.seeds, self.caps = [], []
+            self.seeds, self.caps, self.sampling = [], [], []
 
         def generate(self, input_ids, generation_config=None, **kwargs):
             self.seeds.append(torch.initial_seed())
             if generation_config is not None:
                 self.caps.append(generation_config.max_new_tokens)
+                self.sampling.append(tuple(getattr(generation_config, key) for key in (
+                    "do_sample", "temperature", "top_p", "top_k", "repetition_penalty")))
                 kwargs["max_new_tokens"] = 4
             return super().generate(input_ids, **kwargs)
 
@@ -94,7 +96,8 @@ class Fixture(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        for context in (patch.dict(os.environ, CHECKPOINT_SYNC_ENABLED="0"), contextlib.redirect_stdout(io.StringIO())):
+        for context in (patch.dict(os.environ, CHECKPOINT_SYNC_ENABLED="0"),
+                        patch.object(run_owner, "SESSION_FILE", self.root / "session"), contextlib.redirect_stdout(io.StringIO())):
             context.__enter__()
             self.addCleanup(context.__exit__, None, None, None)
         for key in ("PROMPT_FORMAT", "S4_SFT_DATA", "S4_S2_SOURCE", "S4_GOLD_CACHE_DIR"):
@@ -133,13 +136,18 @@ class Fixture(unittest.TestCase):
 
     def part(self, start, end, name=None, **options):
         return p4.sample_part(self.rows, self.cache, self.root, options.pop("checkpoint", self.checkpoint),
-                              self.root / "parts" / (name or f"{start}-{end}"), start, end, "commit", device="cpu", **options)
+                              self.root / "parts" / (name or f"{start}-{end}"), start, end, "commit", **{"device": "cpu", **options})
 
     def merge(self, files, name="merged.jsonl", **expected):
         return p4.merge_parts(self.rows, self.cache, files, self.root / name, **expected)
 
     def lines(self, path):
         return [json.loads(line) for line in Path(path).read_text().splitlines()]
+
+    def steal(self, folder):
+        """Another machine takes the folder over."""
+        owner = folder / "owner.json"
+        owner.write_text(json.dumps(dict(json.loads(owner.read_text()), launch="other")))
 
     def one_run(self):
         """The command of T53: the whole order in one run with the old defaults."""
@@ -157,6 +165,7 @@ class TestParts(Fixture):
         self.assertIn(EDGE, sampled)
         self.assertEqual(self.policy.seeds, [42 + 1000 * i + k for i in sampled for k in range(4)])
         self.assertEqual(set(self.policy.caps), {256})
+        self.assertEqual(set(self.policy.sampling), {(True, 1.0, 1.0, 0, 1.0)})
         self.assertEqual(self.tokenizer.prompts, [build_prompt(s2_row(i)["question"], DDL, "hint") for i in order if i != BROKEN])
         self.assertEqual([row["question_id"] for row in self.lines(self.root / "one.jsonl")], [f"grpo_train:{i}" for i in sampled])
         self.assertEqual(report["skipped"], [dict(question_id=f"grpo_train:{i}", reason="gold_error" if i == BROKEN else "prompt_overlength")
@@ -262,6 +271,64 @@ class TestParts(Fixture):
                          {"grpo_train:1", "grpo_train:2"})
 
 
+    def test_only_questions_with_mixed_samples_are_kept(self):
+        report = p4.publish(self.root / "signal.jsonl", {}, [dict(question_id=f"grpo_train:{i}", n_correct=i, seconds=[1.0] * 4)
+                                                             for i in range(5)])
+        self.assertEqual([row["keep"] for row in self.lines(self.root / "signal.jsonl")], [False, True, True, True, False])
+        self.assertEqual(report["n_kept"], 3)
+
+    def test_a_part_names_its_gpu_and_refuses_another(self):
+        cut = patch.object(p4, "sample_positions", side_effect=Cut)
+        with patch.object(torch.cuda, "get_device_name", return_value="Tesla T4"), cut, self.assertRaises(Cut):
+            self.part(0, 3, device="cuda:0")
+        self.assertEqual(self.lines(self.root / "parts" / "0-3" / "partial-samples.jsonl")[0]["settings"]["gpu"], "Tesla T4")
+        with patch.object(torch.cuda, "get_device_name", return_value="Tesla P100"), cut, \
+                self.assertRaisesRegex(ValueError, "started with another"):
+            self.part(0, 3, device="cuda:0")
+
+    def test_a_part_taken_over_by_another_session_writes_nothing_more(self):
+        score, weights = self.cache.score, p4.checkpoint_weights
+
+        def run(name):
+            with self.assertRaises(run_owner.OwnershipLost), run_owner.owned([self.root / "parts" / name]):
+                if name == "before":
+                    self.steal(self.root / "parts" / name)
+                self.part(0, 5, name)
+            return self.root / "parts" / name
+
+        def stolen_score(*args):
+            self.steal(self.root / "parts" / "during")
+            return score(*args)
+
+        def stolen_weights(checkpoint):
+            if (self.root / "parts" / "after" / "partial-samples.jsonl").exists():  # Every position is written.
+                self.steal(self.root / "parts" / "after")
+            return weights(checkpoint)
+
+        self.assertEqual([file.name for file in run("before").iterdir()], ["owner.json"])
+        with patch.object(self.cache, "score", stolen_score):
+            during = self.lines(run("during") / "partial-samples.jsonl")
+        self.assertFalse([line for line in during if "n_correct" in line])
+        with patch.object(p4, "checkpoint_weights", stolen_weights):
+            after = run("after")
+        self.assertEqual(len(self.lines(after / "partial-samples.jsonl")), 6)
+        self.assertFalse((after / p4.PART_FILE).exists())
+
+    def test_the_command_refuses_a_wrong_limit_before_it_prepares_anything(self):
+        args = ["s4", "signal", "--project", "p", "--source", "s", "--cache-dir", "c"]
+        complete = [*args, "--checkpoint", "x", "--signal", "y", "--limit"]
+        with patch.object(p4, "prepare", return_value=([], None)) as prepare, patch.object(p4, "sample_signal", return_value={}) as sample:
+            for limit in ("-1", "0", "7640"):
+                with patch.object(sys, "argv", [*complete, limit]), self.assertRaisesRegex(ValueError, "not inside"):
+                    p4.main()
+            with patch.object(sys, "argv", args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                p4.main()
+            prepare.assert_not_called()
+            with patch.object(sys, "argv", [*complete, "7639"]):
+                p4.main()
+            self.assertEqual(sample.call_args.args[-1], 7639)
+
+
 class TestPromptOfTheRecipe(Fixture):
     def sft_prompts(self, path, prompt_format):
         tokenizer = Tokenizer()
@@ -363,13 +430,85 @@ class TestScript(Fixture):
                     patch.object(sys, "argv", ["run_final_grpo.py", *args]), self.assertRaisesRegex(SystemExit, "locked, not frozen"):
                 rf.main()
 
-    def test_part_merge_and_training_on_one_drive_folder(self):
+    def trained_recipe(self):
         sft = self.sft_file()
+        digest = hashlib.sha256(sft.read_bytes()).hexdigest()
         config = dict(rs.screen_config("final-jepa", 42, rs.CPU_RECIPE), sft_data=sft.name, prompt_format="v2",
-                      sft_sha256=hashlib.sha256(sft.read_bytes()).hexdigest())
+                      sft_sha256=digest, sprime_file=sft.name, sprime_sha256=digest)
         trained = self.root / "runs" / "m3-final-jepa-seed42" / "screen.json"
         trained.parent.mkdir(parents=True)
         trained.write_text(json.dumps(dict(config=config)))
+        return sft, config, trained
+
+    def launch(self, config, *args, gpu="Tesla T4", cuda=True, torch_version=None, dirty=False, root=None):
+        """main() on a stub T4; returns its child processes, each with the owner.json files that existed at its start."""
+        children = []
+
+        def run(command, **options):
+            children.append((command, options, [file.parent for file in self.root.rglob("owner.json")]))
+        with patch.multiple(rf, screen_config=lambda name: config, finished_checkpoint=lambda *args: self.checkpoint,
+                            code_provenance=lambda: dict(commit="c", dirty=dirty, code_hash="h")), \
+                patch.object(torch, "__version__", torch_version or config["torch"]), \
+                patch.object(torch.cuda, "is_available", return_value=cuda), \
+                patch.object(torch.cuda, "get_device_name", return_value=gpu), \
+                patch.object(rf.subprocess, "run", run), contextlib.redirect_stderr(io.StringIO()), \
+                patch.object(sys, "argv", ["run_final_grpo.py", *args, "--drive-root", str(root or self.root)]):
+            self.children = children
+            rf.main()
+        return children
+
+    def test_a_part_owns_its_folder_before_the_install_and_the_sampling(self):
+        sft, config, _ = self.trained_recipe()
+        folder = self.root / "runs" / rf.FILTER_RUN / "parts" / "07000-07639"
+        install, sample = self.launch(config, "--start", "7000", "--end", "7639")
+        self.assertIn("install_dependencies", install[0][2])
+        self.assertEqual(sample[0][3:-1], [str(self.root), str(self.checkpoint), str(folder), "7000", "7639", "c"])
+        self.assertEqual(json.loads(sample[0][-1]), dict(prompt_format="v2", sft_data=str(sft), max_length=config["max_length"],
+                                                         max_new_tokens=256))
+        for _, options, owners in (install, sample):
+            self.assertEqual(owners, [folder])
+            self.assertEqual(json.loads(options["env"]["RUN_OWNER"])["folders"], [str(folder)])
+
+    def test_every_refusal_comes_before_any_write_and_any_install(self):
+        sft, config, trained = self.trained_recipe()
+        part = ("--start", "0", "--end", "5")
+
+        def refused(message, *args, error=SystemExit, **options):
+            before = {file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}, set(self.root.rglob("*"))
+            with self.subTest(args=args, **options):
+                with self.assertRaisesRegex(error, message):
+                    self.launch(config, *args, **options)
+                self.assertEqual(self.children, [])
+                self.assertEqual(({file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()},
+                                  set(self.root.rglob("*"))), before)
+        for start, end in ((-1, 3), (3, 3), (5, 4), (0, 7640)):
+            refused("not inside the 7639", f"--start={start}", "--end", str(end), error=ValueError)
+        for cap in (-1, 0, config["max_length"]):
+            for action in (part, ("--merge",), ("--train",)):
+                refused("output cap", *action, f"--max-new-tokens={cap}")
+        for args in (("--start", "0"), ("--merge", "--end", "5"), ("--train", "--end", "5"), ()):
+            refused("^2$", *args)  # Exit code of argparse.
+        for action in (part, ("--merge",), ("--train",)):
+            refused("Drive folder not found", *action, root=self.root / "missing")
+            refused("dirty working tree", *action, dirty=True)
+        for action in (part, ("--train",)):
+            refused("run on a Tesla T4", *action, gpu="Tesla P100")
+            refused("Wrong runtime", *action, torch_version="0.0")
+            refused("Wrong runtime", *action, cuda=False)
+        for key in ("sft_sha256", "prompt_format", "max_length", "max_steps", "seed", "lambda_jepa", "factors", "recipe_sha256"):
+            trained.write_text(json.dumps(dict(config=dict(config, **{key: "other"}))))
+            for action in (part, ("--merge",), ("--train",)):
+                refused(f"trained with another {key}", *action)
+        sft.write_bytes(sft.read_bytes() + b" ")
+        refused("differs from the frozen sha256", *part)
+
+    def test_a_sampler_without_a_finished_training_is_refused(self):
+        _, config, _ = self.trained_recipe()
+        with patch.object(rf, "finished_checkpoint", return_value=None), self.assertRaisesRegex(SystemExit, "is not finished"):
+            rf.sft_checkpoint(config, self.root)
+
+    def test_part_merge_and_training_on_one_drive_folder(self):
+        sft, config, trained = self.trained_recipe()
         drive = patch.multiple(rf, S2_FILE=self.source.name, GOLD_CACHE="gold_cache", LOCAL_DB_DIR=str(self.root),
                                prepare=lambda *args: (self.rows, self.cache), finished_checkpoint=lambda *args: self.checkpoint,
                                sample_part=functools.partial(p4.sample_part, device="cpu"))
@@ -385,7 +524,21 @@ class TestScript(Fixture):
             for other, cap in ((dict(config, sft_sha256="other"), 256), (config, 512)):
                 with self.assertRaisesRegex(ValueError, "sampled with another"):
                     rf.merge(other, self.root, checkpoint, cap)
-            commands = []
+            weights = checkpoint / "adapter_model.bin"
+            weights.write_text("retrained")
+            with self.assertRaisesRegex(ValueError, "sampled with another checkpoint_sha256"):
+                rf.merge(config, self.root, checkpoint, 256)
+            weights.write_text("tiny")
+            run_dir, commands = self.root / "runs" / rf.GRPO_RUN, []
+            with patch.object(rf.subprocess, "run", side_effect=lambda command, **options: commands.append(command)), \
+                    patch.object(rf, "finished_checkpoint", return_value=None), \
+                    patch.object(rf, "prepare", lambda *args: self.steal(run_dir)), self.assertRaises(run_owner.OwnershipLost):
+                rf.train(config, self.root, checkpoint, 256, dict(commit="c", code_hash="h"))
+            self.assertEqual(commands, [])
+            (run_dir / "owner.json").unlink()
+            with patch.object(rf.subprocess, "run"), patch.object(rf, "finished_checkpoint", return_value=None), \
+                    self.assertRaisesRegex(SystemExit, "GRPO ended before step"):
+                rf.train(config, self.root, checkpoint, 256, dict(commit="c", code_hash="h"))
             with patch.object(rf.subprocess, "run", side_effect=lambda command, **options: commands.append(command)), \
                     patch.object(rf, "finished_checkpoint", side_effect=[None, self.checkpoint]):
                 rf.train(config, self.root, checkpoint, 256, dict(commit="c", code_hash="h"))
